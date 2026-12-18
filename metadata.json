@@ -1,0 +1,6 @@
+{
+  "name": "Temir Qo'rg'on 3D",
+  "description": "3D Unity-style armored tank arena shooter with wave survival, upgrades, boss battles, and procedural physics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
