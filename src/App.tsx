@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { PubgMinimap } from './components/PubgMinimap';
 import { ArenaGameEngine } from './game/engine';
-import { MultiplayerClient } from './game/network';
+import { MultiplayerClient, TransportKind } from './game/network';
 import {
   CAMO_LIST,
   DEFAULT_TUNING,
@@ -115,6 +115,7 @@ export default function App() {
 
   // Room Code Multiplayer States
   const [netConnected, setNetConnected] = useState(false);
+  const [netTransport, setNetTransport] = useState<TransportKind>('ws');
   const [myClientId, setMyClientId] = useState('');
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
@@ -167,7 +168,10 @@ export default function App() {
     engineRef.current = engine;
 
     const net = new MultiplayerClient({
-      onConnectionChange: (c) => setNetConnected(c),
+      onConnectionChange: (c, transport) => {
+        setNetConnected(c);
+        if (transport) setNetTransport(transport);
+      },
       onSessionInit: (id) => {
         setMyClientId(id);
         engine.setClientId(id);
@@ -857,7 +861,15 @@ export default function App() {
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-bold text-amber-400 flex items-center gap-1.5">
                       <Users className="w-3.5 h-3.5" />
-                      Xona kodi ({netConnected ? 'Onlayn ulandi' : 'Ulanmoqda...'})
+                      Xona kodi (
+                      {!netConnected
+                        ? 'Ulanmoqda...'
+                        : netTransport === 'vercel-relay'
+                          ? 'Vercel Onlayn · P2P'
+                          : netTransport === 'local-p2p'
+                            ? 'Mahalliy P2P'
+                            : 'WebSocket Onlayn'}
+                      )
                     </span>
                     {roomState && (
                       <button

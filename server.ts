@@ -3,6 +3,7 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import relayHandler from './api/relay.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -713,10 +714,21 @@ setInterval(tickRooms, 50);
 
 async function bootstrapServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, activeRooms: rooms.size });
+    res.json({ ok: true, activeRooms: rooms.size, runtime: 'node-ws' });
+  });
+
+  app.all('/api/relay', (req, res) => {
+    relayHandler(
+      {
+        method: req.method,
+        query: req.query as Record<string, string | string[] | undefined>,
+        body: req.body,
+      },
+      res,
+    );
   });
 
   app.get('/api/rooms/:code', (req, res) => {
