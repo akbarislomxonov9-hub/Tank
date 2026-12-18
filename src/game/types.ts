@@ -6,6 +6,37 @@ export type MatchMode = 'solo' | 'duel' | 'squad2' | 'squad4';
 
 export type ZoneMapId = 'erangel' | 'miramar' | 'vikendi' | 'sanhok';
 
+export type TeamId = 'blue' | 'red';
+
+export const FACTION_INFO: Record<
+  TeamId,
+  {
+    id: TeamId;
+    short: string;
+    name: string;
+    subtitle: string;
+    colorHex: string;
+    ringHex: number;
+  }
+> = {
+  blue: {
+    id: 'blue',
+    short: 'YAXSHI',
+    name: 'Yaxshilar (Maxsus Kuchlar)',
+    subtitle: 'Himoya va tartib kuchlari · Moviy nishon',
+    colorHex: '#38bdf8',
+    ringHex: 0x38bdf8,
+  },
+  red: {
+    id: 'red',
+    short: 'TERROR',
+    name: 'Terror (Qizil Legion)',
+    subtitle: 'Hujumkor isyonchi bo‘linma · Qizil nishon',
+    colorHex: '#f43f5e',
+    ringHex: 0xf43f5e,
+  },
+};
+
 export type TankModelId = 't90' | 'abrams' | 'leopard' | 'k2' | 'terminator';
 export type HullType = 'standard' | 'heavy' | 'scout';
 export type GunType = 'smooth120' | 'siege152' | 'twin40';
@@ -330,7 +361,9 @@ export interface HudSnapshot {
   redScore: number;
   targetScore: number;
   matchWinner: string | null;
-  myTeam: 'blue' | 'red';
+  myTeam: TeamId;
+  reloadProgress: number;
+  aimDistance: number;
 }
 
 export const STORAGE_KEY = 'temir_qorgon_pubg_v3';
@@ -342,6 +375,7 @@ export interface SavedProfile {
   totalKills: number;
   tuning: TankTuning;
   mapId: ZoneMapId;
+  faction: TeamId;
 }
 
 export function loadSavedProfile(): SavedProfile {
@@ -355,6 +389,7 @@ export function loadSavedProfile(): SavedProfile {
         totalKills: 0,
         tuning: { ...DEFAULT_TUNING },
         mapId: 'erangel',
+        faction: 'blue',
       };
     }
     const p = JSON.parse(raw) as Partial<SavedProfile>;
@@ -368,6 +403,7 @@ export function loadSavedProfile(): SavedProfile {
       totalKills: typeof p.totalKills === 'number' ? p.totalKills : 0,
       tuning: { ...DEFAULT_TUNING, ...(p.tuning || {}) },
       mapId: p.mapId && p.mapId in ZONE_MAPS ? p.mapId : 'erangel',
+      faction: p.faction === 'red' ? 'red' : 'blue',
     };
   } catch {
     return {
@@ -377,6 +413,7 @@ export function loadSavedProfile(): SavedProfile {
       totalKills: 0,
       tuning: { ...DEFAULT_TUNING },
       mapId: 'erangel',
+      faction: 'blue',
     };
   }
 }

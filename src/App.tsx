@@ -26,6 +26,7 @@ import { MultiplayerClient } from './game/network';
 import {
   CAMO_LIST,
   DEFAULT_TUNING,
+  FACTION_INFO,
   GunType,
   HudSnapshot,
   HullType,
@@ -35,6 +36,7 @@ import {
   ProTankSpec,
   RoomState,
   TankTuning,
+  TeamId,
   UPGRADE_OPTIONS,
   UpgradeLevels,
   ZONE_MAPS,
@@ -87,7 +89,9 @@ const INITIAL_HUD: HudSnapshot = {
   redScore: 0,
   targetScore: 3,
   matchWinner: null,
-  myTeam: 'blue',
+  myTeam: INITIAL_PROFILE.faction || 'blue',
+  reloadProgress: 1,
+  aimDistance: 24,
 };
 
 type LobbyTab = 'play' | 'tuning' | 'room';
@@ -107,6 +111,7 @@ export default function App() {
   const [tuning, setTuning] = useState<TankTuning>(INITIAL_PROFILE.tuning || DEFAULT_TUNING);
   const [selectedMap, setSelectedMap] = useState<ZoneMapId>(INITIAL_PROFILE.mapId);
   const [selectedMode, setSelectedMode] = useState<MatchMode>('solo');
+  const [selectedFaction, setSelectedFaction] = useState<TeamId>(INITIAL_PROFILE.faction || 'blue');
 
   // Room Code Multiplayer States
   const [netConnected, setNetConnected] = useState(false);
@@ -114,7 +119,7 @@ export default function App() {
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [roomError, setRoomError] = useState('');
-  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedCode, setCopiedCode] = useState<'none' | 'code' | 'link'>('none');
 
   // Mobile Auto-Rotate & Compact Controls
   const [isMobileDevice, setIsMobileDevice] = useState(false);
@@ -196,6 +201,18 @@ export default function App() {
     netRef.current = net;
     engine.attachNetworkClient(net, '');
 
+    // Check URL ?room=CODE for direct room invite join
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlRoom = params.get('room')?.trim().toUpperCase().slice(0, 8);
+      if (urlRoom && urlRoom.length >= 4) {
+        setJoinCodeInput(urlRoom);
+        setLobbyTab('room');
+      }
+    } catch {
+      // Ignore query parse error
+    }
+
     return () => {
       net.dispose();
       engine.dispose();
@@ -270,6 +287,14 @@ export default function App() {
     }
   };
 
+  const handleFactionSelect = (team: TeamId) => {
+    setSelectedFaction(team);
+    engineRef.current?.setFaction(team);
+    if (roomState) {
+      netRef.current?.updateRoom({ team });
+    }
+  };
+
   const handleNameChange = (val: string) => {
     setPlayerName(val);
     engineRef.current?.setPlayerName(val);
@@ -278,24 +303,28 @@ export default function App() {
   const handleCreateRoom = (mode: MatchMode) => {
     if (mode === 'solo') return;
     setRoomError('');
-    netRef.current?.createRoom(playerName, mode, selectedMap, tuning);
+    netRef.current?.createRoom(playerName, mode, selectedMap, tuning, selectedFaction);
   };
 
   const handleJoinRoom = () => {
     const code = joinCodeInput.trim().toUpperCase();
     if (code.length < 4) {
-      setRoomError("Kamida 4 ta belgili xona kodini kiriting.");
+      setRoomError('Kamida 4 ta belgili xona kodini kiriting.');
       return;
     }
     setRoomError('');
-    netRef.current?.joinRoom(code, playerName, tuning);
+    netRef.current?.joinRoom(code, playerName, tuning, selectedFaction);
   };
 
-  const handleCopyCode = () => {
+  const handleCopyCode = (kind: 'code' | 'link') => {
     if (!roomState) return;
-    navigator.clipboard?.writeText(roomState.code).catch(() => {});
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 1800);
+    const text =
+      kind === 'link'
+        ? `${window.location.origin}${window.location.pathname}?room=${roomState.code}`
+        : roomState.code;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedCode(kind);
+    setTimeout(() => setCopiedCode('none'), 1800);
   };
 
   const handleStartAction = () => {
@@ -359,8 +388,8 @@ export default function App() {
     hud.cameraMode === 'tactical'
       ? 'Taktik'
       : hud.cameraMode === 'chase'
-        ? 'Orqa'
-        : 'Komandir';
+        ? '3-Shaxs'
+        : '1-Shaxs';
 
   const compactUi = isMobileDevice;
 
@@ -421,7 +450,7 @@ export default function App() {
                     [
                       { id: 'play', label: 'Lobbi' },
                       { id: 'tuning', label: 'Tyuning' },
-                      { id: 'room', label: 'Kodli Xona' },
+                      { id: 'room', label: 'Xona kodi' },
                     ] as const
                   ).map((tab) => (
                     <button
@@ -481,18 +510,50 @@ export default function App() {
 
             {/* Middle Lobby Content (Left compact panel, open center/right for 3D Tank!) */}
             <div className="flex-1 flex items-center justify-between gap-3 my-2 min-h-0">
-              {/* TAB 1: PLAY / MAP & MODE */}
+              {/* TAB 1: PLAY / FACTION, MAP & MODE */}
               {lobbyTab === 'play' && (
                 <div className="pointer-events-auto w-72 sm:w-80 max-h-full overflow-y-auto rounded-lg border border-slate-800 bg-[#0f141c]/90 p-3 shadow-xl flex flex-col gap-2.5">
+                  {/* Faction Selector: Yaxshi vs Terror */}
                   <div>
-                    <p className="text-[11px] font-semibold text-amber-400 mb-1.5">
+                    <p className="text-[11px] font-semibold text-amber-400 mb-1">
+                      Tomonni Tanlash (Yaxshi / Terror)
+                    </p>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(['blue', 'red'] as const).map((tid) => {
+                        const f = FACTION_INFO[tid];
+                        const active = selectedFaction === tid;
+                        return (
+                          <button
+                            key={tid}
+                            type="button"
+                            onClick={() => handleFactionSelect(tid)}
+                            className={`rounded border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                              active
+                                ? tid === 'blue'
+                                  ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                                  : 'border-rose-400 bg-rose-500/20 text-rose-200'
+                                : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="text-[11px] font-bold">{f.short}</div>
+                            <div className="text-[9px] text-slate-400 truncate">
+                              {tid === 'blue' ? 'Maxsus Kuchlar' : 'Qizil Legion'}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-semibold text-amber-400 mb-1">
                       Jang Rejimi
                     </p>
                     <div className="grid grid-cols-2 gap-1.5">
                       {(
                         [
                           { id: 'solo', label: 'Yakka (To‘lqin)' },
-                          { id: 'duel', label: '1 vs 1 (Kod)' },
+                          { id: 'duel', label: '1 vs 1 (Xona kodi)' },
                           { id: 'squad2', label: '2 vs 2 (Guruh)' },
                           { id: 'squad4', label: '4 vs 4 (Guruh)' },
                         ] as const
@@ -514,7 +575,7 @@ export default function App() {
                   </div>
 
                   <div>
-                    <p className="text-[11px] font-semibold text-amber-400 mb-1.5">
+                    <p className="text-[11px] font-semibold text-amber-400 mb-1">
                       Zona / Xarita (480m Katta Maydon)
                     </p>
                     <div className="grid grid-cols-1 gap-1">
@@ -546,16 +607,25 @@ export default function App() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleStartAction}
-                    className="mt-0.5 w-full inline-flex items-center justify-center gap-2 rounded bg-amber-500 hover:bg-amber-400 active:scale-[0.99] py-2 text-xs font-bold text-slate-950 transition-all cursor-pointer shadow-md"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    {selectedMode === 'solo'
-                      ? 'JANGGA KIRISH'
-                      : 'KODLI XONA YARATISH'}
-                  </button>
+                  <div className="flex flex-col gap-1.5 mt-0.5">
+                    <button
+                      type="button"
+                      onClick={handleStartAction}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded bg-amber-500 hover:bg-amber-400 active:scale-[0.99] py-2 text-xs font-bold text-slate-950 transition-all cursor-pointer shadow-md"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      {selectedMode === 'solo'
+                        ? 'JANGGA KIRISH'
+                        : 'XONA KODI YARATISH'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLobbyTab('room')}
+                      className="w-full rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 py-1.5 text-[11px] font-semibold text-amber-300 cursor-pointer"
+                    >
+                      Xona kodi orqali kirish
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -781,13 +851,13 @@ export default function App() {
                 </div>
               )}
 
-              {/* TAB 3: ROOM CODE MULTIPLAYER (1v1 & SQUAD) */}
+              {/* TAB 3: XONA KODI MULTIPLAYER (1v1 & SQUAD · YAXSHI vs TERROR) */}
               {lobbyTab === 'room' && (
                 <div className="pointer-events-auto w-80 sm:w-96 max-h-full overflow-y-auto rounded-lg border border-slate-800 bg-[#0f141c]/92 p-3 shadow-xl flex flex-col gap-2.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-bold text-amber-400 flex items-center gap-1.5">
                       <Users className="w-3.5 h-3.5" />
-                      Kodli Xona ({netConnected ? 'Onlayn' : 'Ulanmoqda...'})
+                      Xona kodi ({netConnected ? 'Onlayn ulandi' : 'Ulanmoqda...'})
                     </span>
                     {roomState && (
                       <button
@@ -811,9 +881,34 @@ export default function App() {
 
                   {!roomState ? (
                     <>
+                      {/* Faction Choice for Room Create / Join */}
+                      <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
+                        <p className="text-[10px] font-semibold text-slate-300 mb-1.5">
+                          Qaysi tomonda o‘ynaysiz?
+                        </p>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(['blue', 'red'] as const).map((tid) => (
+                            <button
+                              key={tid}
+                              type="button"
+                              onClick={() => handleFactionSelect(tid)}
+                              className={`rounded border py-1.5 px-2 text-[11px] font-bold cursor-pointer ${
+                                selectedFaction === tid
+                                  ? tid === 'blue'
+                                    ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                                    : 'border-rose-400 bg-rose-500/20 text-rose-300'
+                                  : 'border-slate-700 bg-slate-950 text-slate-400'
+                              }`}
+                            >
+                              {tid === 'blue' ? 'YAXSHI (Maxsus)' : 'TERROR (Legion)'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
                       <div className="rounded border border-slate-800 bg-slate-900/80 p-2.5">
                         <p className="text-[11px] font-semibold text-slate-200 mb-1.5">
-                          Yangi Xona Ochish
+                          Xona kodi yaratish
                         </p>
                         <div className="grid grid-cols-3 gap-1.5">
                           <button
@@ -842,7 +937,7 @@ export default function App() {
 
                       <div className="rounded border border-slate-800 bg-slate-900/80 p-2.5">
                         <p className="text-[11px] font-semibold text-slate-200 mb-1.5">
-                          Kod Orqali Qo'shilish
+                          Xona kodi orqali kirish
                         </p>
                         <div className="flex gap-1.5">
                           <input
@@ -851,8 +946,11 @@ export default function App() {
                             onChange={(e) =>
                               setJoinCodeInput(e.target.value.toUpperCase())
                             }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleJoinRoom();
+                            }}
                             maxLength={8}
-                            placeholder="KOD (masalan: AB49XZ)"
+                            placeholder="Xona kodi (AB49XZ)"
                             className="flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-xs uppercase text-white focus:border-amber-500 focus:outline-none"
                           />
                           <button
@@ -867,28 +965,37 @@ export default function App() {
                     </>
                   ) : (
                     <>
-                      {/* Active Room Header & Shareable Code */}
-                      <div className="flex items-center justify-between rounded border border-amber-500/40 bg-amber-950/30 px-2.5 py-1.5">
+                      {/* Active Room Header & Shareable Xona kodi */}
+                      <div className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/30 px-2.5 py-1.5">
                         <div>
                           <span className="text-[10px] text-amber-200 block">
-                            Xona Kodi (Do'stga yuboring)
+                            Xona kodi (Do‘stga yuboring)
                           </span>
                           <span className="font-mono-num text-base font-bold tracking-widest text-amber-400">
                             {roomState.code}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleCopyCode}
-                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-slate-900 px-2 py-1 text-[11px] font-semibold text-amber-300 cursor-pointer"
-                        >
-                          {copiedCode ? (
-                            <Check className="w-3 h-3" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                          {copiedCode ? 'Nusxalandi' : 'Nusxalash'}
-                        </button>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCode('code')}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-slate-900 px-2 py-1 text-[10px] font-semibold text-amber-300 cursor-pointer"
+                          >
+                            {copiedCode === 'code' ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            {copiedCode === 'code' ? 'Nusxalandi' : 'Kod'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCode('link')}
+                            className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-semibold text-slate-200 cursor-pointer"
+                          >
+                            {copiedCode === 'link' ? 'Havola ✓' : 'Havola'}
+                          </button>
+                        </div>
                       </div>
 
                       {/* Host Settings */}
@@ -938,7 +1045,7 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Teams Roster */}
+                      {/* Teams Roster: YAXSHILAR vs TERROR */}
                       <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                         {(['blue', 'red'] as const).map((teamId) => {
                           const list = roomState.members.filter(
@@ -961,16 +1068,18 @@ export default function App() {
                                       : 'text-rose-400'
                                   }`}
                                 >
-                                  {teamId === 'blue' ? "KO'K JAMOA" : 'QIZIL JAMOA'}
+                                  {teamId === 'blue' ? 'YAXSHILAR' : 'TERROR'}
                                 </span>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    netRef.current?.updateRoom({ team: teamId })
-                                  }
+                                  onClick={() => {
+                                    setSelectedFaction(teamId);
+                                    engineRef.current?.setFaction(teamId);
+                                    netRef.current?.updateRoom({ team: teamId });
+                                  }}
                                   className="text-[10px] text-slate-300 underline cursor-pointer"
                                 >
-                                  O'tish
+                                  O‘tish
                                 </button>
                               </div>
                               {list.length === 0 ? (
@@ -981,7 +1090,7 @@ export default function App() {
                                 list.map((m) => (
                                   <div
                                     key={m.id}
-                                    className="truncate text-slate-200 font-medium"
+                                    className="truncate text-slate-200 font-medium text-[10px]"
                                   >
                                     {m.name} {m.isHost ? '(Host)' : ''}
                                   </div>
@@ -1017,7 +1126,7 @@ export default function App() {
               <div className="hidden sm:flex flex-col items-end gap-1.5 self-end">
                 <div className="rounded-lg border border-slate-800 bg-[#0f141c]/88 px-3 py-2 text-right">
                   <div className="text-[10px] text-slate-400">
-                    Joriy Xarita · {ZONE_MAPS[selectedMap].name}
+                    {FACTION_INFO[selectedFaction].short} · {ZONE_MAPS[selectedMap].name}
                   </div>
                   <div className="text-xs font-bold text-white mt-0.5">
                     {(
@@ -1033,9 +1142,49 @@ export default function App() {
             {/* Compact Footer Controls Hint */}
             <div className="pointer-events-auto flex items-center justify-between text-[10px] text-slate-400 px-1">
               <span>
-                WASD: Yurish · Sichqoncha: Otish · Q: Tutun · Shift: Tezlanish · E: EMP
+                WASD: Yurish · Sichqoncha: Otish · V: Ko‘rish · Q: Tutun · Shift: Tezlanish · E: EMP
               </span>
               <span>{autoRotated ? 'Avto-gorizontal rejim faol' : ''}</span>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== 1ST-PERSON COMMANDER / SNIPER OPTIC OVERLAY ==================== */}
+        {!isInMenuOrLobby && hud.cameraMode === 'commander' && hud.phase === 'playing' && (
+          <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
+            <svg
+              viewBox="0 0 320 200"
+              className="w-72 h-44 sm:w-[440px] sm:h-[260px] opacity-90"
+            >
+              {/* Outer vignette brackets */}
+              <path
+                d="M 24 44 L 24 24 L 44 24 M 276 24 L 296 24 L 296 44 M 24 156 L 24 176 L 44 176 M 276 176 L 296 176 L 296 156"
+                fill="none"
+                stroke="#f59e0b"
+                strokeWidth="1.4"
+              />
+              {/* Ballistic crosshair hairlines */}
+              <line x1="90" y1="100" x2="148" y2="100" stroke="#f59e0b" strokeWidth="1" />
+              <line x1="172" y1="100" x2="230" y2="100" stroke="#f59e0b" strokeWidth="1" />
+              <line x1="160" y1="44" x2="160" y2="88" stroke="#f59e0b" strokeWidth="1" />
+              <line x1="160" y1="112" x2="160" y2="166" stroke="#f59e0b" strokeWidth="1" />
+              {/* Drop compensation stadia ticks */}
+              <line x1="152" y1="120" x2="168" y2="120" stroke="#fbbf24" strokeWidth="0.9" />
+              <line x1="155" y1="134" x2="165" y2="134" stroke="#fbbf24" strokeWidth="0.9" />
+              <line x1="157" y1="148" x2="163" y2="148" stroke="#fbbf24" strokeWidth="0.9" />
+              {/* Center chevron & ring */}
+              <circle cx="160" cy="100" r="14" fill="none" stroke="#38bdf8" strokeWidth="0.9" strokeOpacity="0.7" />
+              <polygon points="160,96 155,103 165,103" fill="none" stroke="#ef4444" strokeWidth="1.2" />
+            </svg>
+            <div className="absolute bottom-28 sm:bottom-32 flex items-center gap-3 rounded border border-amber-500/35 bg-[#0b1018]/85 px-2.5 py-0.5 text-[10px] font-mono-num text-amber-300">
+              <span>MASOFA: {hud.aimDistance}m</span>
+              <span>·</span>
+              <span>
+                O‘QLASH:{' '}
+                {hud.reloadProgress >= 0.99 ? 'TAYYOR' : `${Math.round(hud.reloadProgress * 100)}%`}
+              </span>
+              <span>·</span>
+              <span className="text-slate-300">[V] Ko‘rish</span>
             </div>
           </div>
         )}
@@ -1050,6 +1199,14 @@ export default function App() {
                 <div className="rounded border border-slate-800 bg-[#0b1018]/90 px-2.5 py-1.5 shadow">
                   {hud.mode === 'solo' ? (
                     <div className="flex items-center gap-2.5 text-[11px]">
+                      <span
+                        className={`font-bold ${
+                          hud.myTeam === 'red' ? 'text-rose-400' : 'text-sky-400'
+                        }`}
+                      >
+                        {FACTION_INFO[hud.myTeam].short}
+                      </span>
+                      <span className="text-slate-500">·</span>
                       <span className="font-bold text-amber-400">
                         To'lqin {hud.wave}
                       </span>
@@ -1064,9 +1221,9 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="flex items-center gap-2 text-[11px] font-mono-num font-bold">
-                      <span className="text-sky-400">KO'K {hud.blueScore}</span>
+                      <span className="text-sky-400">YAXSHI {hud.blueScore}</span>
                       <span className="text-slate-500">:</span>
-                      <span className="text-rose-400">{hud.redScore} QIZIL</span>
+                      <span className="text-rose-400">{hud.redScore} TERROR</span>
                       <span className="text-[10px] text-slate-400 font-normal">
                         /{hud.targetScore}
                       </span>
@@ -1139,10 +1296,11 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => engineRef.current?.cycleCameraMode()}
+                      title="Ko'rishni o'zgartirish (V)"
                       className="rounded border border-slate-700 bg-[#0b1018]/90 px-2 py-1 text-[10px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
                     >
                       <Camera className="w-3 h-3 text-amber-400" />
-                      {!compactUi && cameraLabel}
+                      {compactUi ? cameraLabel : `V · ${cameraLabel}`}
                     </button>
                     <button
                       type="button"
@@ -1158,11 +1316,15 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        hud.mode === 'solo'
-                          ? engineRef.current?.pauseGame()
-                          : engineRef.current?.returnToMenu()
-                      }
+                      onClick={() => {
+                        if (hud.mode === 'solo') {
+                          engineRef.current?.pauseGame();
+                        } else {
+                          netRef.current?.leaveRoom();
+                          setRoomState(null);
+                          engineRef.current?.returnToMenu();
+                        }
+                      }}
                       className="rounded border border-slate-700 bg-[#0b1018]/90 px-2 py-1 text-[10px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
                     >
                       <Pause className="w-3 h-3" />
@@ -1489,9 +1651,9 @@ export default function App() {
                     {hud.matchWinner || "G'alaba!"}
                   </h2>
                   <div className="mt-3 flex items-center justify-center gap-4 rounded border border-slate-800 bg-slate-900 p-2.5 font-mono-num text-base font-bold">
-                    <span className="text-sky-400">KO'K: {hud.blueScore}</span>
+                    <span className="text-sky-400">YAXSHI: {hud.blueScore}</span>
                     <span className="text-slate-500">-</span>
-                    <span className="text-rose-400">QIZIL: {hud.redScore}</span>
+                    <span className="text-rose-400">TERROR: {hud.redScore}</span>
                   </div>
                 </>
               )}

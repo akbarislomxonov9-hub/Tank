@@ -21,6 +21,7 @@ import {
   CameraMode,
   DEFAULT_TUNING,
   EnemyKind,
+  FACTION_INFO,
   GamePhase,
   HudSnapshot,
   KillFeedItem,
@@ -31,6 +32,7 @@ import {
   RoomState,
   saveProfile,
   TankTuning,
+  TeamId,
   UPGRADE_OPTIONS,
   UpgradeLevels,
   ZONE_MAPS,
@@ -183,6 +185,7 @@ export class ArenaGameEngine {
 
   // Profile & Tuning
   private mapId: ZoneMapId = 'erangel';
+  private faction: TeamId = 'blue';
   private tuning: TankTuning;
   private playerName: string;
   private highScore = 0;
@@ -197,7 +200,7 @@ export class ArenaGameEngine {
   private rotatedPortrait = false;
 
   private myId = '';
-  private myTeam: 'blue' | 'red' = 'blue';
+  private myTeam: TeamId = 'blue';
   private myAlive = true;
   private netClient: MultiplayerClient | null = null;
   private netSendTimer = 0;
@@ -210,6 +213,7 @@ export class ArenaGameEngine {
   private turretYaw = 0;
   private recoilAmt = 0;
   private barrelToggle = 0;
+  private dustTimer = 0;
 
   private hp = 150;
   private maxHp = 150;
@@ -233,6 +237,7 @@ export class ArenaGameEngine {
   private upgrades: UpgradeLevels = { armor: 1, cannon: 1, engine: 1, shield: 1 };
 
   private fireTimer = 0;
+  private currentFireRate = 0.45;
   private dashTimer = 0;
   private dashCooldown = 0;
   private dashMaxCooldown = 2.6;
@@ -307,6 +312,8 @@ export class ArenaGameEngine {
     this.totalCareerKills = profile.totalKills;
     this.tuning = { ...profile.tuning };
     this.mapId = profile.mapId;
+    this.faction = profile.faction || 'blue';
+    this.myTeam = this.faction;
 
     this.initThree();
     this.bindEvents();
@@ -589,6 +596,15 @@ export class ArenaGameEngine {
     this.emitHud(true);
   }
 
+  public setFaction(team: TeamId): void {
+    if (this.faction === team && this.myTeam === team) return;
+    this.faction = team;
+    this.myTeam = team;
+    this.rebuildPlayerTank();
+    this.persistProfile();
+    this.emitHud(true);
+  }
+
   public setTuning(next: TankTuning): void {
     this.tuning = { ...next };
     this.rebuildPlayerTank();
@@ -625,7 +641,7 @@ export class ArenaGameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (e.repeat) return;
     const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
     this.keys.add(e.code);
 
@@ -644,7 +660,7 @@ export class ArenaGameEngine {
       this.triggerShockwave();
     } else if (e.code === 'KeyQ') {
       this.triggerSmoke();
-    } else if (e.code === 'KeyC') {
+    } else if (e.code === 'KeyV' || e.code === 'KeyC') {
       this.cycleCameraMode();
     } else if (e.code === 'KeyF') {
       this.toggleAutoAim();
@@ -668,10 +684,21 @@ export class ArenaGameEngine {
       _ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     }
     _raycaster.setFromCamera(_ndc, this.camera);
-    if (_raycaster.ray.intersectPlane(_aimPlane, _v1)) {
+    const hit = _raycaster.ray.intersectPlane(_aimPlane, _v1);
+    if (hit && _v1.distanceTo(this.camera.position) < 280) {
       this.aimWorldX = _v1.x;
       this.aimWorldZ = _v1.z;
       this.hasMouseMoved = true;
+    } else {
+      // In 1st-person or 3rd-person low-angle views, project ray horizontally ahead
+      _v2.copy(_raycaster.ray.direction);
+      _v2.y = 0;
+      if (_v2.lengthSq() > 0.0001) {
+        _v2.normalize();
+        this.aimWorldX = this.playerX + _v2.x * 85;
+        this.aimWorldZ = this.playerZ + _v2.z * 85;
+        this.hasMouseMoved = true;
+      }
     }
   }
 
@@ -732,7 +759,7 @@ export class ArenaGameEngine {
   public startSoloGame(): void {
     this.clearDynamicEntities();
     this.mode = 'solo';
-    this.myTeam = 'blue';
+    this.myTeam = this.faction;
     this.myAlive = true;
     this.rebuildPlayerTank();
 
@@ -785,6 +812,7 @@ export class ArenaGameEngine {
     zoneCenterX: number;
     zoneCenterZ: number;
     zoneTimer: number;
+    players?: RemotePlayerSnapshot[];
   }): void {
     this.clearDynamicEntities();
     this.mode = data.room.mode;
@@ -793,7 +821,7 @@ export class ArenaGameEngine {
     }
 
     const me = data.room.members.find((m) => m.id === this.myId);
-    this.myTeam = me?.team || 'blue';
+    this.myTeam = me?.team || this.faction;
     this.myAlive = true;
     if (me?.tuning) this.tuning = { ...me.tuning };
     this.rebuildPlayerTank();
@@ -811,15 +839,25 @@ export class ArenaGameEngine {
     this.matchWinner = null;
     this.killFeed = [];
 
-    this.playerX = 0;
-    this.playerZ = this.myTeam === 'blue' ? 70 : -70;
-    this.hullYaw = this.myTeam === 'blue' ? Math.PI : 0;
-    this.turretYaw = this.hullYaw;
+    const spawnMe = data.players?.find((p) => p.id === this.myId);
+    this.playerX = spawnMe ? spawnMe.x : 0;
+    this.playerZ = spawnMe ? spawnMe.z : this.myTeam === 'blue' ? 95 : -95;
+    this.hullYaw = spawnMe ? spawnMe.hullYaw : this.myTeam === 'blue' ? Math.PI : 0;
+    this.turretYaw = spawnMe ? spawnMe.turretYaw : this.hullYaw;
+    this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
     this.playerVx = 0;
     this.playerVz = 0;
     this.dashCooldown = 0;
     this.shockwaveCooldown = 0;
     this.smokeCooldown = 0;
+
+    if (data.players) {
+      for (const p of data.players) {
+        if (p.id !== this.myId) {
+          this.upsertRemoteTank(p);
+        }
+      }
+    }
 
     this.zoneRadius = data.zoneRadius;
     this.targetZoneRadius = data.targetZoneRadius;
@@ -828,12 +866,16 @@ export class ArenaGameEngine {
     this.zoneTimer = data.zoneTimer;
     this.outsideZone = false;
 
+    this.camPos.set(this.playerX, 26, this.playerZ + 22);
+    this.camLook.set(this.playerX, 1.2, this.playerZ);
+
     this.restoreBarrels();
     this.phase = 'playing';
+    const fLabel = FACTION_INFO[this.myTeam].short;
     this.showAnnouncement(
       this.mode === 'duel'
-        ? '1 VS 1 DUEL BOSHLANDI!'
-        : `${this.mode === 'squad2' ? '2 VS 2' : '4 VS 4'} GURUH JANGI BOSHLANDI!`,
+        ? `1 VS 1 (${fLabel}) JANG BOSHLANDI!`
+        : `${this.mode === 'squad2' ? '2 VS 2' : '4 VS 4'} · ${fLabel} BOSHLANDI!`,
     );
     this.emitHud(true);
   }
@@ -948,9 +990,18 @@ export class ArenaGameEngine {
     );
   }
 
-  public applyServerHit(hit: { targetId: string; x: number; z: number; damage: number }): void {
-    this.spawnBurst(hit.x, 1.1, hit.z, 0xf97316, 10, 8);
-    soundEngine.playHit();
+  public applyServerHit(hit: { targetId: string; x: number; z: number; damage: number; impact?: boolean }): void {
+    this.spawnBurst(
+      hit.x,
+      1.1,
+      hit.z,
+      hit.impact ? 0x94a3b8 : 0xf97316,
+      hit.impact ? 6 : 10,
+      hit.impact ? 5 : 8,
+    );
+    if (!hit.impact) {
+      soundEngine.playHit();
+    }
     if (hit.targetId === this.myId) {
       this.cameraShake = Math.max(this.cameraShake, 0.35);
     }
@@ -1020,6 +1071,18 @@ export class ArenaGameEngine {
     const order: CameraMode[] = ['tactical', 'chase', 'commander'];
     const idx = order.indexOf(this.cameraMode);
     this.cameraMode = order[(idx + 1) % order.length];
+    const targetFov =
+      this.cameraMode === 'commander' ? 36 : this.cameraMode === 'chase' ? 54 : 48;
+    this.camera.fov = targetFov;
+    this.camera.updateProjectionMatrix();
+
+    const label =
+      this.cameraMode === 'tactical'
+        ? "KO'RISH: TAKTIK (YUQORIDAN)"
+        : this.cameraMode === 'chase'
+          ? "KO'RISH: 3-SHAXS (ORQADAN)"
+          : "KO'RISH: 1-SHAXS (SNAYPER OPTIKA)";
+    this.showAnnouncement(label);
     this.emitHud(true);
   }
 
@@ -1252,6 +1315,7 @@ export class ArenaGameEngine {
       totalKills: this.totalCareerKills,
       tuning: this.tuning,
       mapId: this.mapId,
+      faction: this.faction,
     });
   }
 
@@ -1309,8 +1373,14 @@ export class ArenaGameEngine {
 
     // Menu / Lobby 3D Garage Showcase
     if (this.phase === 'menu' || this.phase === 'lobby') {
+      if (this.camera.fov !== 48) {
+        this.camera.fov = 48;
+        this.camera.updateProjectionMatrix();
+      }
       this.menuOrbitAngle += dt * (this.garageFocus ? 0.42 : 0.24);
       this.playerRig.root.visible = true;
+      this.playerRig.shieldMesh.visible = false;
+      this.playerRig.teamRing.visible = true;
       this.playerRig.root.position.set(0, 0, 0);
       this.playerRig.hull.rotation.set(0, 0, 0);
       this.playerRig.turret.rotation.y = Math.sin(elapsed * 0.65) * 0.4;
@@ -1331,7 +1401,7 @@ export class ArenaGameEngine {
     this.blueZoneMesh.visible = true;
     this.blueZoneMesh.position.set(this.zoneCenterX, 14, this.zoneCenterZ);
     this.blueZoneMesh.scale.set(this.zoneRadius, 1, this.zoneRadius);
-    this.reticleMesh.visible = this.phase === 'playing' && this.myAlive;
+    this.reticleMesh.visible = this.phase === 'playing' && this.myAlive && this.cameraMode !== 'commander';
 
     if (this.phase !== 'playing') return;
 
@@ -1502,8 +1572,20 @@ export class ArenaGameEngine {
       w.rotation.x += speedMag * dt * 1.4;
     }
 
-    // Shield Sphere
-    this.playerRig.shieldMesh.visible = this.shield > 2 || this.invulnTimer > 0;
+    // Realistic Track Dust Wake while driving fast
+    this.dustTimer -= dt;
+    if (speedMag > 4.5 && this.dustTimer <= 0) {
+      this.dustTimer = 0.09;
+      const bx = this.playerX - Math.sin(this.hullYaw) * 2.2;
+      const bz = this.playerZ - Math.cos(this.hullYaw) * 2.2;
+      const dustColor =
+        this.mapId === 'vikendi' ? 0xdbeafe : this.mapId === 'miramar' ? 0xd6b078 : 0x78716c;
+      this.spawnBurst(bx, 0.25, bz, dustColor, 2, 2.6);
+    }
+
+    // Shield Sphere (hidden in 1st-person commander view so optics stay crystal clear)
+    this.playerRig.shieldMesh.visible =
+      this.cameraMode !== 'commander' && (this.shield > 2 || this.invulnTimer > 0);
     if (this.playerRig.shieldMesh.visible) {
       this.playerRig.shieldMesh.rotation.y = elapsed * 0.8;
       const mat = this.playerRig.shieldMesh.material as THREE.MeshStandardMaterial;
@@ -1540,8 +1622,8 @@ export class ArenaGameEngine {
         }
       }
       if (!autoTargetFound && !this.hasMouseMoved) {
-        targetAimX = this.playerX + Math.sin(this.hullYaw) * 14;
-        targetAimZ = this.playerZ + Math.cos(this.hullYaw) * 14;
+        targetAimX = this.playerX + Math.sin(this.hullYaw) * 24;
+        targetAimZ = this.playerZ + Math.cos(this.hullYaw) * 24;
       }
     }
 
@@ -1589,20 +1671,26 @@ export class ArenaGameEngine {
     }
 
     baseRate = Math.max(0.13, (baseRate - (this.upgrades.cannon - 1) * 0.025) / spec.fireRateMult);
-    this.fireTimer = overdrive ? baseRate * 0.55 : baseRate;
+    this.currentFireRate = overdrive ? baseRate * 0.55 : baseRate;
+    this.fireTimer = this.currentFireRate;
     const dmg = Math.round(
       (baseDmg + (this.upgrades.cannon - 1) * 10) * spec.dmgMult * (overdrive ? 1.25 : 1),
     );
 
     this.barrelToggle = (this.barrelToggle + 1) % this.playerRig.muzzles.length;
     const muzzle = this.playerRig.muzzles[this.barrelToggle];
-    this.recoilAmt = this.tuning.gun === 'siege152' ? 0.58 : 0.36;
+    this.recoilAmt = effectiveGun === 'siege152' ? 0.62 : 0.38;
+    this.cameraShake = Math.max(
+      this.cameraShake,
+      effectiveGun === 'siege152' ? 0.32 : effectiveGun === 'twin40' ? 0.12 : 0.2,
+    );
 
     this.playerRig.root.updateMatrixWorld(true);
     muzzle.getWorldPosition(_v1);
     this.muzzleLight.position.copy(_v1);
-    this.muzzleLight.intensity = 5.5;
-    this.spawnBurst(_v1.x, 1.3, _v1.z, 0xfbbf24, 5, 6);
+    this.muzzleLight.intensity = 6.5;
+    this.spawnBurst(_v1.x, 1.35, _v1.z, 0xfbbf24, 6, 7);
+    this.spawnBurst(_v1.x, 1.4, _v1.z, 0x94a3b8, 3, 3.2);
 
     if (this.mode !== 'solo' && this.netClient) {
       this.netClient.sendPlayerFire(_v1.x, _v1.z, this.turretYaw);
@@ -1755,29 +1843,31 @@ export class ArenaGameEngine {
                 stickerDataUrl: null,
               };
 
-    const rig = createRealisticTank(enemyTuning, this.textures, 0xf43f5e);
+    const enemyColor = this.myTeam === 'blue' ? 0xf43f5e : 0x38bdf8;
+    const rig = createRealisticTank(enemyTuning, this.textures, enemyColor);
     if (kind === 'boss') rig.root.scale.setScalar(1.42);
     rig.root.position.set(x, 0, z);
     this.scene.add(rig.root);
 
+    const enemyPrefix = this.myTeam === 'blue' ? 'Terror' : 'Alpha';
     let hp = 68;
     let speed = 8.4;
     let radius = 2.05;
     let fireCooldown = 1.65;
-    let name = 'Skaut Tank';
+    let name = `${enemyPrefix} Skaut`;
 
     if (kind === 'heavy') {
       hp = 155;
       speed = 5.6;
       radius = 2.35;
       fireCooldown = 1.8;
-      name = "Og'ir Tank";
+      name = `${enemyPrefix} Og'ir`;
     } else if (kind === 'blitz') {
       hp = 54;
       speed = 12.6;
       radius = 1.85;
       fireCooldown = 0.9;
-      name = 'Tezkor Pantera';
+      name = `${enemyPrefix} Pantera`;
     } else if (kind === 'boss') {
       hp = 920 * scaleMult;
       speed = 4.8;
@@ -2265,24 +2355,45 @@ export class ArenaGameEngine {
   }
 
   private updateCamera(dt: number): void {
-    let offX = 0;
-    let offY = 30;
-    let offZ = 24;
-
-    if (this.cameraMode === 'chase') {
-      offX = -Math.sin(this.hullYaw) * 18;
-      offZ = -Math.cos(this.hullYaw) * 18;
-      offY = 10.5;
-    } else if (this.cameraMode === 'commander') {
-      offX = 0;
-      offY = 19;
-      offZ = 16;
-    }
-
     const sx = (Math.random() - 0.5) * this.cameraShake * 1.4;
     const sy = (Math.random() - 0.5) * this.cameraShake * 1.1;
 
-    _v3.set(this.playerX + offX + sx, offY + sy, this.playerZ + offZ);
+    if (this.cameraMode === 'chase') {
+      // Authentic 3rd-Person behind-turret chase camera
+      const backX = -Math.sin(this.turretYaw) * 13.0;
+      const backZ = -Math.cos(this.turretYaw) * 13.0;
+      const aheadX = Math.sin(this.turretYaw) * 16.0;
+      const aheadZ = Math.cos(this.turretYaw) * 16.0;
+
+      _v3.set(this.playerX + backX + sx, 5.4 + sy, this.playerZ + backZ);
+      this.camPos.x = THREE.MathUtils.damp(this.camPos.x, _v3.x, 9, dt);
+      this.camPos.y = THREE.MathUtils.damp(this.camPos.y, _v3.y, 9, dt);
+      this.camPos.z = THREE.MathUtils.damp(this.camPos.z, _v3.z, 9, dt);
+      this.camera.position.copy(this.camPos);
+
+      this.camLook.x = THREE.MathUtils.damp(this.camLook.x, this.playerX + aheadX, 12, dt);
+      this.camLook.y = 1.75;
+      this.camLook.z = THREE.MathUtils.damp(this.camLook.z, this.playerZ + aheadZ, 12, dt);
+      this.camera.lookAt(this.camLook);
+      return;
+    }
+
+    if (this.cameraMode === 'commander') {
+      // Authentic 1st-Person Commander / Gunner Cupola Periscope Optic
+      const eyeX = this.playerX + Math.sin(this.turretYaw) * 0.95;
+      const eyeZ = this.playerZ + Math.cos(this.turretYaw) * 0.95;
+      const lookX = this.playerX + Math.sin(this.turretYaw) * 48;
+      const lookZ = this.playerZ + Math.cos(this.turretYaw) * 48;
+
+      this.camPos.set(eyeX + sx * 0.4, 2.48 + sy * 0.4, eyeZ);
+      this.camera.position.copy(this.camPos);
+      this.camLook.set(lookX, 1.85, lookZ);
+      this.camera.lookAt(this.camLook);
+      return;
+    }
+
+    // Tactical Overview Camera
+    _v3.set(this.playerX + sx, 30 + sy, this.playerZ + 24);
     this.camPos.x = THREE.MathUtils.damp(this.camPos.x, _v3.x, 7.5, dt);
     this.camPos.y = THREE.MathUtils.damp(this.camPos.y, _v3.y, 7.5, dt);
     this.camPos.z = THREE.MathUtils.damp(this.camPos.z, _v3.z, 7.5, dt);
@@ -2323,6 +2434,13 @@ export class ArenaGameEngine {
 
     const boss = this.soloEnemies.find((e) => e.kind === 'boss');
     const headingRad = ((-this.turretYaw * 180) / Math.PI + 360) % 360;
+    const aimDistance = Math.round(
+      Math.hypot(this.aimWorldX - this.playerX, this.aimWorldZ - this.playerZ),
+    );
+    const reloadProgress =
+      this.currentFireRate > 0
+        ? Math.max(0, Math.min(1, 1 - this.fireTimer / this.currentFireRate))
+        : 1;
 
     this.onHudUpdate({
       phase: this.phase,
@@ -2375,6 +2493,8 @@ export class ArenaGameEngine {
       targetScore: this.targetScore,
       matchWinner: this.matchWinner,
       myTeam: this.myTeam,
+      reloadProgress,
+      aimDistance,
     });
   }
 

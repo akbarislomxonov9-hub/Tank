@@ -10,6 +10,43 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const ARENA_RADIUS = 240;
 
+// Authoritative 33 compound obstacle colliders matching models.ts
+const SERVER_OBSTACLES: [number, number, number][] = [
+  [0, 0, 5.2],
+  [-34, -30, 4.0],
+  [34, -30, 4.0],
+  [-34, 30, 4.0],
+  [34, 30, 4.0],
+  [0, -64, 4.4],
+  [0, 64, 4.4],
+  [-64, 0, 4.4],
+  [64, 0, 4.4],
+  [-82, -78, 4.2],
+  [82, -78, 4.2],
+  [-82, 78, 4.2],
+  [82, 78, 4.2],
+  [-118, 28, 4.5],
+  [118, -28, 4.5],
+  [28, -118, 4.5],
+  [-28, 118, 4.5],
+  [-132, -108, 4.8],
+  [132, -108, 4.8],
+  [-132, 108, 4.8],
+  [132, 108, 4.8],
+  [0, -148, 5.0],
+  [0, 148, 5.0],
+  [-148, 0, 5.0],
+  [148, 0, 5.0],
+  [-178, -62, 4.2],
+  [178, 62, 4.2],
+  [-62, 178, 4.2],
+  [62, -178, 4.2],
+  [-92, -162, 4.0],
+  [92, 162, 4.0],
+  [-162, 92, 4.0],
+  [162, -92, 4.0],
+];
+
 type MatchMode = 'duel' | 'squad2' | 'squad4';
 type ZoneMapId = 'erangel' | 'miramar' | 'vikendi' | 'sanhok';
 type TeamId = 'blue' | 'red';
@@ -64,6 +101,7 @@ interface PlayerRuntime {
   botFireTimer: number;
   botStrafeDir: number;
   botStrafeTimer: number;
+  lastFireAt: number;
   ws?: WebSocket;
 }
 
@@ -246,7 +284,7 @@ function startMatch(room: ServerRoom): void {
       const id = `bot_b_${Date.now()}_${botIdx++}`;
       room.players.set(id, {
         id,
-        name: `Alpha-Bot ${i + 1}`,
+        name: `Yaxshi-Alpha ${i + 1}`,
         team: 'blue',
         ready: true,
         isHost: false,
@@ -278,6 +316,7 @@ function startMatch(room: ServerRoom): void {
         botFireTimer: 1 + Math.random(),
         botStrafeDir: Math.random() > 0.5 ? 1 : -1,
         botStrafeTimer: 2,
+        lastFireAt: 0,
       });
     }
 
@@ -285,7 +324,7 @@ function startMatch(room: ServerRoom): void {
       const id = `bot_r_${Date.now()}_${botIdx++}`;
       room.players.set(id, {
         id,
-        name: `Red-Bot ${i + 1}`,
+        name: `Terror-Legion ${i + 1}`,
         team: 'red',
         ready: true,
         isHost: false,
@@ -317,6 +356,7 @@ function startMatch(room: ServerRoom): void {
         botFireTimer: 1 + Math.random(),
         botStrafeDir: Math.random() > 0.5 ? 1 : -1,
         botStrafeTimer: 2,
+        lastFireAt: 0,
       });
     }
   }
@@ -348,12 +388,32 @@ function startMatch(room: ServerRoom): void {
     p.deaths = 0;
     p.alive = true;
     p.respawnTimer = 0;
+    p.lastFireAt = 0;
     const sp = spawnPointForTeam(p.team, p.team === 'blue' ? bIdx++ : rIdx++, room.zoneRadius);
     p.x = sp.x;
     p.z = sp.z;
     p.hullYaw = sp.yaw;
     p.turretYaw = sp.yaw;
   }
+
+  const playersSnap = Array.from(room.players.values()).map((a) => ({
+    id: a.id,
+    name: a.name,
+    team: a.team,
+    isBot: a.isBot,
+    tuning: a.tuning,
+    x: a.x,
+    z: a.z,
+    hullYaw: a.hullYaw,
+    turretYaw: a.turretYaw,
+    hp: Math.ceil(a.hp),
+    maxHp: a.maxHp,
+    shield: Math.ceil(a.shield),
+    maxShield: a.maxShield,
+    alive: a.alive,
+    kills: a.kills,
+    deaths: a.deaths,
+  }));
 
   broadcastRoom(room, 'room:state', serializeRoom(room));
   broadcastRoom(room, 'match:started', {
@@ -363,6 +423,7 @@ function startMatch(room: ServerRoom): void {
     zoneCenterX: room.zoneCenterX,
     zoneCenterZ: room.zoneCenterZ,
     zoneTimer: room.zoneTimer,
+    players: playersSnap,
   });
 }
 
@@ -531,6 +592,27 @@ function tickRooms(): void {
         continue;
       }
 
+      // Solid compound bunker collision on server
+      let blocked = false;
+      for (let k = 0; k < SERVER_OBSTACLES.length; k++) {
+        const [ox, oz, orad] = SERVER_OBSTACLES[k];
+        if (Math.hypot(pr.x - ox, pr.z - oz) < orad + pr.radius) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) {
+        room.projectiles.splice(i, 1);
+        broadcastRoom(room, 'match:hit', {
+          targetId: 'obstacle',
+          x: pr.x,
+          z: pr.z,
+          damage: 0,
+          impact: true,
+        });
+        continue;
+      }
+
       for (const target of actors) {
         if (!target.alive || target.team === pr.team || target.id === pr.ownerId) continue;
         if (Math.hypot(pr.x - target.x, pr.z - target.z) < 2.3 + pr.radius) {
@@ -582,10 +664,10 @@ function tickRooms(): void {
         .sort((a, b) => b.kills - a.kills)[0];
       room.winnerName =
         room.mode === 'duel'
-          ? topMember?.name || (room.winnerTeam === 'blue' ? "Ko'k Tank" : 'Qizil Tank')
+          ? `${topMember?.name || 'Tank'} (${room.winnerTeam === 'blue' ? 'YAXSHI' : 'TERROR'})`
           : room.winnerTeam === 'blue'
-            ? "Ko'k Guruh (Alpha)"
-            : 'Qizil Guruh (Bravo)';
+            ? 'YAXSHILAR (MAXSUS KUCHLAR)'
+            : 'TERRORCHILAR (QIZIL LEGION)';
 
       broadcastRoom(room, 'match:over', {
         winnerTeam: room.winnerTeam,
@@ -637,6 +719,25 @@ async function bootstrapServer() {
     res.json({ ok: true, activeRooms: rooms.size });
   });
 
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase().slice(0, 8);
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({ exists: false, message: `Xona kodi "${code}" topilmadi.` });
+      return;
+    }
+    const humans = Array.from(room.players.values()).filter((p) => !p.isBot).length;
+    res.json({
+      exists: true,
+      code: room.code,
+      mode: room.mode,
+      mapId: room.mapId,
+      status: room.status,
+      playerCount: humans,
+      maxPlayers: maxPlayersForMode(room.mode),
+    });
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
 
@@ -654,6 +755,11 @@ async function bootstrapServer() {
         return;
       }
       if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'ws:ping') {
+        sendToClient(ws, 'ws:pong', {});
+        return;
+      }
+
       const payload = msg.payload || {};
 
       if (msg.type === 'room:create') {
@@ -671,6 +777,7 @@ async function bootstrapServer() {
           mapRaw === 'miramar' || mapRaw === 'vikendi' || mapRaw === 'sanhok'
             ? mapRaw
             : 'erangel';
+        const team: TeamId = payload.team === 'red' ? 'red' : 'blue';
         const name = String(payload.name || 'Komandir').trim().slice(0, 18) || 'Komandir';
         const tuning = sanitizeTuning(payload.tuning);
         const code = generateRoomCode();
@@ -703,7 +810,7 @@ async function bootstrapServer() {
         room.players.set(clientId, {
           id: clientId,
           name,
-          team: 'blue',
+          team,
           ready: true,
           isHost: true,
           isBot: false,
@@ -723,6 +830,7 @@ async function bootstrapServer() {
           botFireTimer: 1,
           botStrafeDir: 1,
           botStrafeTimer: 2,
+          lastFireAt: 0,
           ws,
         });
 
@@ -734,17 +842,41 @@ async function bootstrapServer() {
 
       if (msg.type === 'room:join') {
         const code = String(payload.code || '').trim().toUpperCase().slice(0, 8);
+        if (!code || code.length < 4) {
+          sendToClient(ws, 'room:error', { message: 'To‘g‘ri xona kodini kiriting.' });
+          return;
+        }
         const room = rooms.get(code);
         if (!room) {
-          sendToClient(ws, 'room:error', { message: `Xona "${code}" topilmadi.` });
+          sendToClient(ws, 'room:error', { message: `Xona kodi "${code}" topilmadi.` });
           return;
         }
         if (room.status === 'playing') {
           sendToClient(ws, 'room:error', { message: 'Bu xonada jang allaqachon boshlangan.' });
           return;
         }
-        const humanPlayers = Array.from(room.players.values()).filter((p) => !p.isBot);
-        if (humanPlayers.length >= maxPlayersForMode(room.mode)) {
+        if (room.status === 'finished') {
+          // Reset completed room back to lobby so invited players can start a rematch
+          room.status = 'waiting';
+          for (const [pid, p] of room.players.entries()) {
+            if (p.isBot) room.players.delete(pid);
+          }
+        }
+
+        // Leave previous room cleanly if switching rooms
+        if (currentRoomCode && currentRoomCode !== code && rooms.has(currentRoomCode)) {
+          const old = rooms.get(currentRoomCode)!;
+          old.players.delete(clientId);
+          const remOld = Array.from(old.players.values()).filter((p) => !p.isBot);
+          if (remOld.length === 0) rooms.delete(currentRoomCode);
+          else broadcastRoom(old, 'room:state', serializeRoom(old));
+        }
+
+        const humanPlayers = Array.from(room.players.values()).filter(
+          (p) => !p.isBot && p.id !== clientId,
+        );
+        const maxTotal = maxPlayersForMode(room.mode);
+        if (humanPlayers.length >= maxTotal) {
           sendToClient(ws, 'room:error', { message: "Xona to'lib bo'lgan." });
           return;
         }
@@ -753,16 +885,29 @@ async function bootstrapServer() {
         const tuning = sanitizeTuning(payload.tuning);
         const vitals = computeTankVitals(tuning);
 
+        const maxPerTeam = maxTotal / 2;
         const blueCnt = humanPlayers.filter((p) => p.team === 'blue').length;
         const redCnt = humanPlayers.filter((p) => p.team === 'red').length;
-        const assignedTeam: TeamId = redCnt < blueCnt ? 'red' : 'blue';
+
+        let assignedTeam: TeamId;
+        if (payload.team === 'blue' && blueCnt < maxPerTeam) {
+          assignedTeam = 'blue';
+        } else if (payload.team === 'red' && redCnt < maxPerTeam) {
+          assignedTeam = 'red';
+        } else if (blueCnt < maxPerTeam && blueCnt <= redCnt) {
+          assignedTeam = 'blue';
+        } else if (redCnt < maxPerTeam) {
+          assignedTeam = 'red';
+        } else {
+          assignedTeam = 'blue';
+        }
 
         room.players.set(clientId, {
           id: clientId,
           name,
           team: assignedTeam,
           ready: true,
-          isHost: false,
+          isHost: room.hostId === clientId,
           isBot: false,
           tuning,
           x: 0,
@@ -780,6 +925,7 @@ async function bootstrapServer() {
           botFireTimer: 1,
           botStrafeDir: 1,
           botStrafeTimer: 2,
+          lastFireAt: 0,
           ws,
         });
 
@@ -796,7 +942,23 @@ async function bootstrapServer() {
 
       if (msg.type === 'room:update') {
         if (payload.team === 'blue' || payload.team === 'red') {
-          member.team = payload.team;
+          const targetTeam: TeamId = payload.team;
+          if (targetTeam !== member.team) {
+            const maxPerTeam = maxPlayersForMode(room.mode) / 2;
+            const targetTeamHumans = Array.from(room.players.values()).filter(
+              (p) => !p.isBot && p.team === targetTeam,
+            ).length;
+            if (targetTeamHumans < maxPerTeam) {
+              member.team = targetTeam;
+            } else {
+              sendToClient(ws, 'room:error', {
+                message:
+                  targetTeam === 'blue'
+                    ? 'Yaxshilar tomoni to‘lgan!'
+                    : 'Terror tomoni to‘lgan!',
+              });
+            }
+          }
         }
         if (typeof payload.ready === 'boolean') {
           member.ready = payload.ready;
@@ -852,14 +1014,15 @@ async function bootstrapServer() {
         const hullYaw = Number(payload.hullYaw);
         const turretYaw = Number(payload.turretYaw);
         if (Number.isFinite(x) && Number.isFinite(z)) {
-          const dist = Math.hypot(x, z);
+          let clampedX = x;
+          let clampedZ = z;
+          const dist = Math.hypot(clampedX, clampedZ);
           if (dist > ARENA_RADIUS) {
-            member.x = (x / dist) * ARENA_RADIUS;
-            member.z = (z / dist) * ARENA_RADIUS;
-          } else {
-            member.x = x;
-            member.z = z;
+            clampedX = (clampedX / dist) * ARENA_RADIUS;
+            clampedZ = (clampedZ / dist) * ARENA_RADIUS;
           }
+          member.x = clampedX;
+          member.z = clampedZ;
         }
         if (Number.isFinite(hullYaw)) member.hullYaw = hullYaw;
         if (Number.isFinite(turretYaw)) member.turretYaw = turretYaw;
@@ -867,25 +1030,36 @@ async function bootstrapServer() {
       }
 
       if (msg.type === 'player:fire' && room.status === 'playing' && member.alive) {
+        const nowMs = Date.now();
+        const effectiveGun = member.tuning.model === 'terminator' ? 'twin40' : member.tuning.gun;
+        const minCooldownMs = effectiveGun === 'twin40' ? 140 : effectiveGun === 'siege152' ? 520 : 280;
+        if (nowMs - member.lastFireAt < minCooldownMs) return;
+        member.lastFireAt = nowMs;
+
         const x = Number(payload.x);
         const z = Number(payload.z);
         const angle = Number(payload.angle);
         if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(angle)) return;
 
+        // Validate firing origin is close to authoritative player position
+        const originDist = Math.hypot(x - member.x, z - member.z);
+        const fireX = originDist > 6 ? member.x + Math.sin(angle) * 3.1 : x;
+        const fireZ = originDist > 6 ? member.z + Math.cos(angle) * 3.1 : z;
+
         let dmg =
-          member.tuning.gun === 'siege152'
+          effectiveGun === 'siege152'
             ? 44
-            : member.tuning.gun === 'twin40'
+            : effectiveGun === 'twin40'
               ? 19
               : 30;
         if (member.tuning.model === 'leopard') dmg = Math.round(dmg * 1.2);
         else if (member.tuning.model === 'abrams') dmg = Math.round(dmg * 1.15);
 
-        const speed = member.tuning.gun === 'siege152' ? 58 : 70;
+        const speed = effectiveGun === 'siege152' ? 58 : 70;
         const weapon =
-          member.tuning.gun === 'siege152'
+          effectiveGun === 'siege152'
             ? '152mm'
-            : member.tuning.gun === 'twin40'
+            : effectiveGun === 'twin40'
               ? '40mm'
               : '120mm';
 
@@ -893,8 +1067,8 @@ async function bootstrapServer() {
           id: room.nextProjId++,
           ownerId: member.id,
           team: member.team,
-          x,
-          z,
+          x: fireX,
+          z: fireZ,
           vx: Math.sin(angle) * speed,
           vz: Math.cos(angle) * speed,
           damage: dmg,

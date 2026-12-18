@@ -1,9 +1,9 @@
-import { MatchMode, RoomState, TankTuning, ZoneMapId } from './types';
+import { MatchMode, RoomState, TankTuning, TeamId, ZoneMapId } from './types';
 
 export interface RemotePlayerSnapshot {
   id: string;
   name: string;
-  team: 'blue' | 'red';
+  team: TeamId;
   isBot: boolean;
   tuning: TankTuning;
   x: number;
@@ -22,7 +22,7 @@ export interface RemotePlayerSnapshot {
 export interface ServerShotEvent {
   id: number;
   ownerId: string;
-  team: 'blue' | 'red';
+  team: TeamId;
   x: number;
   z: number;
   vx: number;
@@ -37,8 +37,8 @@ export interface ServerKillEvent {
   killer: string;
   victim: string;
   weapon: string;
-  killerTeam?: 'blue' | 'red';
-  victimTeam?: 'blue' | 'red';
+  killerTeam?: TeamId;
+  victimTeam?: TeamId;
 }
 
 export interface MatchStatePayload {
@@ -64,13 +64,14 @@ export interface NetworkCallbacks {
     zoneCenterX: number;
     zoneCenterZ: number;
     zoneTimer: number;
+    players?: RemotePlayerSnapshot[];
   }) => void;
   onMatchState?: (state: MatchStatePayload) => void;
   onMatchShot?: (shot: ServerShotEvent) => void;
-  onMatchHit?: (hit: { targetId: string; x: number; z: number; damage: number }) => void;
+  onMatchHit?: (hit: { targetId: string; x: number; z: number; damage: number; impact?: boolean }) => void;
   onMatchKill?: (kill: ServerKillEvent) => void;
   onMatchOver?: (data: {
-    winnerTeam: 'blue' | 'red';
+    winnerTeam: TeamId;
     winnerName: string;
     blueScore: number;
     redScore: number;
@@ -84,6 +85,8 @@ export class MultiplayerClient {
   private callbacks: NetworkCallbacks;
   private clientId = '';
   private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private pendingMessages: string[] = [];
   private disposed = false;
 
   constructor(callbacks: NetworkCallbacks) {
@@ -110,6 +113,16 @@ export class MultiplayerClient {
 
       ws.onopen = () => {
         this.callbacks.onConnectionChange?.(true);
+        while (this.pendingMessages.length > 0 && ws.readyState === WebSocket.OPEN) {
+          const next = this.pendingMessages.shift();
+          if (next) ws.send(next);
+        }
+        if (this.pingTimer !== null) clearInterval(this.pingTimer);
+        this.pingTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ws:ping', payload: {} }));
+          }
+        }, 20000);
       };
 
       ws.onmessage = (ev) => {
@@ -119,7 +132,7 @@ export class MultiplayerClient {
         } catch {
           return;
         }
-        if (!parsed.type) return;
+        if (!parsed.type || parsed.type === 'ws:pong') return;
         const p = parsed.payload as Record<string, unknown>;
 
         switch (parsed.type) {
@@ -145,6 +158,7 @@ export class MultiplayerClient {
                 zoneCenterX: number;
                 zoneCenterZ: number;
                 zoneTimer: number;
+                players?: RemotePlayerSnapshot[];
               },
             );
             break;
@@ -156,7 +170,7 @@ export class MultiplayerClient {
             break;
           case 'match:hit':
             this.callbacks.onMatchHit?.(
-              p as unknown as { targetId: string; x: number; z: number; damage: number },
+              p as unknown as { targetId: string; x: number; z: number; damage: number; impact?: boolean },
             );
             break;
           case 'match:kill':
@@ -165,7 +179,7 @@ export class MultiplayerClient {
           case 'match:over':
             this.callbacks.onMatchOver?.(
               p as unknown as {
-                winnerTeam: 'blue' | 'red';
+                winnerTeam: TeamId;
                 winnerName: string;
                 blueScore: number;
                 redScore: number;
@@ -179,8 +193,12 @@ export class MultiplayerClient {
       ws.onclose = () => {
         this.callbacks.onConnectionChange?.(false);
         this.ws = null;
+        if (this.pingTimer !== null) {
+          clearInterval(this.pingTimer);
+          this.pingTimer = null;
+        }
         if (!this.disposed) {
-          this.reconnectTimer = window.setTimeout(() => this.connect(), 2000);
+          this.reconnectTimer = window.setTimeout(() => this.connect(), 1600);
         }
       };
 
@@ -192,52 +210,65 @@ export class MultiplayerClient {
     }
   }
 
-  private send(type: string, payload: unknown): void {
+  private send(type: string, payload: unknown, queueIfOffline = false): void {
+    const raw = JSON.stringify({ type, payload });
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type, payload }));
+      this.ws.send(raw);
+    } else if (queueIfOffline && this.pendingMessages.length < 10) {
+      this.pendingMessages.push(raw);
     }
   }
 
-  public createRoom(name: string, mode: MatchMode, mapId: ZoneMapId, tuning: TankTuning): void {
-    this.send('room:create', { name, mode, mapId, tuning });
+  public createRoom(
+    name: string,
+    mode: MatchMode,
+    mapId: ZoneMapId,
+    tuning: TankTuning,
+    team: TeamId = 'blue',
+  ): void {
+    this.send('room:create', { name, mode, mapId, tuning, team }, true);
   }
 
-  public joinRoom(code: string, name: string, tuning: TankTuning): void {
-    this.send('room:join', { code, name, tuning });
+  public joinRoom(
+    code: string,
+    name: string,
+    tuning: TankTuning,
+    team?: TeamId,
+  ): void {
+    this.send('room:join', { code, name, tuning, team }, true);
   }
 
   public updateRoom(data: {
-    team?: 'blue' | 'red';
+    team?: TeamId;
     ready?: boolean;
     mode?: MatchMode;
     mapId?: ZoneMapId;
     fillBots?: boolean;
     tuning?: TankTuning;
   }): void {
-    this.send('room:update', data);
+    this.send('room:update', data, true);
   }
 
   public startRoomMatch(): void {
-    this.send('room:start', {});
+    this.send('room:start', {}, true);
   }
 
   public leaveRoom(): void {
-    this.send('room:leave', {});
+    this.send('room:leave', {}, false);
   }
 
   public sendPlayerState(x: number, z: number, hullYaw: number, turretYaw: number): void {
-    this.send('player:state', { x, z, hullYaw, turretYaw });
+    this.send('player:state', { x, z, hullYaw, turretYaw }, false);
   }
 
   public sendPlayerFire(x: number, z: number, angle: number): void {
-    this.send('player:fire', { x, z, angle });
+    this.send('player:fire', { x, z, angle }, false);
   }
 
   public dispose(): void {
     this.disposed = true;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-    }
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    if (this.pingTimer !== null) clearInterval(this.pingTimer);
     this.ws?.close();
     this.ws = null;
   }
