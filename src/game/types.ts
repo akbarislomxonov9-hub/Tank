@@ -302,14 +302,40 @@ export interface RoomMember {
   alive: boolean;
 }
 
+export interface PendingJoinRequest {
+  id: string;
+  name: string;
+  team: TeamId;
+  tuning: TankTuning;
+  requestedAt: number;
+}
+
+export interface ServerSummary {
+  code: string;
+  serverName: string;
+  hostName: string;
+  hostHero: TankModelId;
+  mode: MatchMode;
+  mapId: ZoneMapId;
+  status: 'waiting' | 'playing' | 'finished';
+  locked: boolean;
+  playerCount: number;
+  maxPlayers: number;
+  pendingCount: number;
+  createdAt: number;
+}
+
 export interface RoomState {
   code: string;
+  serverName: string;
   mode: MatchMode;
   mapId: ZoneMapId;
   hostId: string;
   status: 'waiting' | 'playing' | 'finished';
+  locked: boolean;
   fillBots: boolean;
   members: RoomMember[];
+  pendingRequests: PendingJoinRequest[];
   blueScore: number;
   redScore: number;
   targetScore: number;

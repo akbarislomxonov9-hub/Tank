@@ -1,5 +1,13 @@
 import { HostRoomSimulator } from './hostSim';
-import { MatchMode, RoomState, TankTuning, TeamId, ZoneMapId } from './types';
+import {
+  MatchMode,
+  PendingJoinRequest,
+  RoomState,
+  ServerSummary,
+  TankTuning,
+  TeamId,
+  ZoneMapId,
+} from './types';
 
 export type TransportKind = 'ws' | 'vercel-relay' | 'local-p2p';
 
@@ -55,11 +63,35 @@ export interface MatchStatePayload {
   players: RemotePlayerSnapshot[];
 }
 
+export interface JoinRequestEvent {
+  code: string;
+  serverName: string;
+  mode: MatchMode;
+  request: PendingJoinRequest;
+}
+
+export interface JoinPendingEvent {
+  code: string;
+  serverName: string;
+  hostName: string;
+  mode: MatchMode;
+}
+
+export interface JoinRejectedEvent {
+  code: string;
+  serverName: string;
+  message: string;
+}
+
 export interface NetworkCallbacks {
   onSessionInit?: (clientId: string) => void;
+  onRoomsList?: (servers: ServerSummary[]) => void;
   onRoomJoined?: (room: RoomState) => void;
   onRoomState?: (room: RoomState) => void;
   onRoomError?: (message: string) => void;
+  onJoinPending?: (info: JoinPendingEvent) => void;
+  onJoinRequest?: (ev: JoinRequestEvent) => void;
+  onJoinRejected?: (ev: JoinRejectedEvent) => void;
   onMatchStarted?: (data: {
     room: RoomState;
     zoneRadius: number;
@@ -133,6 +165,8 @@ export class MultiplayerClient {
   private relayHostId = '';
   private relaySeq = 0;
   private relayPollTimer: number | null = null;
+  private directoryPollTimer: number | null = null;
+  private localDirectory = new Map<string, ServerSummary>();
   private lastRelayStatePost = 0;
   private hostSim: HostRoomSimulator | null = null;
   private bc: BroadcastChannel | null = null;
@@ -260,6 +294,60 @@ export class MultiplayerClient {
     }
     this.callbacks.onSessionInit?.(this.clientId);
     this.callbacks.onConnectionChange?.(true, this.transport);
+    this.requestRoomList();
+    this.startDirectoryPoll();
+    this.bc?.postMessage({ type: 'dir:query', senderId: this.clientId });
+  }
+
+  private startDirectoryPoll(): void {
+    if (this.directoryPollTimer !== null) return;
+    this.directoryPollTimer = window.setInterval(() => {
+      if (this.disposed || this.transport === 'ws') return;
+      this.requestRoomList();
+    }, 2500);
+  }
+
+  private emitLocalDirectory(): void {
+    const now = Date.now();
+    for (const [k, s] of this.localDirectory.entries()) {
+      if (now - s.createdAt > 45 * 60 * 1000 && !this.hostSim) {
+        this.localDirectory.delete(k);
+      }
+    }
+    const list = Array.from(this.localDirectory.values());
+    list.sort((a, b) => Number(a.locked) - Number(b.locked) || b.createdAt - a.createdAt);
+    this.callbacks.onRoomsList?.(list);
+  }
+
+  private syncRelayMeta(): void {
+    if (!this.hostSim) return;
+    const summary = this.hostSim.getSummary();
+    this.localDirectory.set(summary.code, summary);
+    this.emitLocalDirectory();
+    this.bc?.postMessage({
+      type: 'dir:upsert',
+      senderId: this.clientId,
+      summary,
+    });
+    if (this.transport === 'vercel-relay') {
+      fetch('/api/relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'meta',
+          code: summary.code,
+          clientId: this.clientId,
+          serverName: summary.serverName,
+          hostHero: summary.hostHero,
+          mode: summary.mode,
+          mapId: summary.mapId,
+          status: summary.status,
+          locked: summary.locked,
+          playerCount: summary.playerCount,
+          pendingCount: summary.pendingCount,
+        }),
+      }).catch(() => {});
+    }
   }
 
   private dispatchEvent(type: string, rawPayload: unknown): void {
@@ -269,6 +357,11 @@ export class MultiplayerClient {
         this.clientId = String(p.clientId || this.clientId);
         this.callbacks.onSessionInit?.(this.clientId);
         break;
+      case 'rooms:list':
+        if (Array.isArray(p.servers)) {
+          this.callbacks.onRoomsList?.(p.servers as ServerSummary[]);
+        }
+        break;
       case 'room:joined':
         this.callbacks.onRoomJoined?.(p as unknown as RoomState);
         break;
@@ -277,6 +370,15 @@ export class MultiplayerClient {
         break;
       case 'room:error':
         this.callbacks.onRoomError?.(String(p.message || 'Xatolik yuz berdi'));
+        break;
+      case 'room:pending':
+        this.callbacks.onJoinPending?.(p as unknown as JoinPendingEvent);
+        break;
+      case 'room:join_request':
+        this.callbacks.onJoinRequest?.(p as unknown as JoinRequestEvent);
+        break;
+      case 'room:rejected':
+        this.callbacks.onJoinRejected?.(p as unknown as JoinRejectedEvent);
         break;
       case 'match:started':
         this.callbacks.onMatchStarted?.(
@@ -342,6 +444,9 @@ export class MultiplayerClient {
       this.relayPollTimer = null;
     }
     if (this.hostSim) {
+      const deadCode = this.hostSim.code;
+      this.localDirectory.delete(deadCode);
+      this.bc?.postMessage({ type: 'dir:remove', senderId: this.clientId, code: deadCode });
       if (this.relayCode && this.transport === 'vercel-relay') {
         fetch('/api/relay', {
           method: 'POST',
@@ -355,6 +460,7 @@ export class MultiplayerClient {
       }
       this.hostSim.dispose();
       this.hostSim = null;
+      this.emitLocalDirectory();
     }
     for (const pc of this.rtcPeers.values()) pc.close();
     this.rtcPeers.clear();
@@ -412,8 +518,31 @@ export class MultiplayerClient {
       targetId?: string;
       type?: string;
       payload?: unknown;
+      summary?: ServerSummary;
     };
-    if (!msg.code || msg.code !== this.relayCode || msg.senderId === this.clientId) return;
+    if (msg.senderId === this.clientId) return;
+
+    // Cross-tab live server browser discovery
+    if (msg.type === 'dir:query' && this.hostSim) {
+      this.bc?.postMessage({
+        type: 'dir:upsert',
+        senderId: this.clientId,
+        summary: this.hostSim.getSummary(),
+      });
+      return;
+    }
+    if (msg.type === 'dir:upsert' && msg.summary && msg.summary.code) {
+      this.localDirectory.set(msg.summary.code, msg.summary);
+      this.emitLocalDirectory();
+      return;
+    }
+    if (msg.type === 'dir:remove' && msg.code) {
+      this.localDirectory.delete(msg.code);
+      this.emitLocalDirectory();
+      return;
+    }
+
+    if (!msg.code || msg.code !== this.relayCode) return;
     if (msg.targetId && msg.targetId !== this.clientId) return;
     if (msg.type) {
       this.handleIncomingRelayEnvelope(msg.senderId || '', msg.type, msg.payload);
@@ -538,6 +667,10 @@ export class MultiplayerClient {
       }
       if (type === 'room:update') {
         this.hostSim.handleRoomUpdate(senderId, p as Parameters<HostRoomSimulator['handleRoomUpdate']>[1]);
+        return;
+      }
+      if (type === 'room:cancel_request') {
+        this.hostSim.handleCancelRequest(senderId);
         return;
       }
       if (type === 'room:leave') {
@@ -669,15 +802,52 @@ export class MultiplayerClient {
 
   // ==================== PUBLIC MULTIPLAYER API ====================
 
+  public async requestRoomList(): Promise<void> {
+    if (this.transport === 'ws') {
+      this.sendWs('rooms:get', {}, false);
+      return;
+    }
+    if (this.transport === 'vercel-relay') {
+      try {
+        const resp = await fetch('/api/relay?action=list', { cache: 'no-store' });
+        if (resp.ok) {
+          const data = (await resp.json()) as { servers?: ServerSummary[] };
+          if (Array.isArray(data.servers)) {
+            for (const s of data.servers) {
+              this.localDirectory.set(s.code, s);
+            }
+            if (this.hostSim) {
+              const mine = this.hostSim.getSummary();
+              this.localDirectory.set(mine.code, mine);
+            }
+            // Also prune vanished non-host rooms returned by API
+            const activeCodes = new Set(data.servers.map((s) => s.code));
+            if (this.hostSim) activeCodes.add(this.hostSim.code);
+            for (const k of this.localDirectory.keys()) {
+              if (!activeCodes.has(k)) this.localDirectory.delete(k);
+            }
+            this.emitLocalDirectory();
+            return;
+          }
+        }
+      } catch {
+        // Fallback to local directory
+      }
+    }
+    this.bc?.postMessage({ type: 'dir:query', senderId: this.clientId });
+    this.emitLocalDirectory();
+  }
+
   public createRoom(
     name: string,
+    serverName: string,
     mode: MatchMode,
     mapId: ZoneMapId,
     tuning: TankTuning,
     team: TeamId = 'blue',
   ): void {
     if (this.transport === 'ws') {
-      this.sendWs('room:create', { name, mode, mapId, tuning, team }, true);
+      this.sendWs('room:create', { name, serverName, mode, mapId, tuning, team }, true);
       return;
     }
 
@@ -687,6 +857,9 @@ export class MultiplayerClient {
     this.relayHostId = this.clientId;
     this.relaySeq = 0;
 
+    const cleanHost = name.trim().slice(0, 18) || 'Komandir';
+    const cleanServerName = serverName.trim().slice(0, 28) || `${cleanHost} Arenasi`;
+
     if (this.transport === 'vercel-relay') {
       fetch('/api/relay', {
         method: 'POST',
@@ -695,6 +868,9 @@ export class MultiplayerClient {
           action: 'create',
           code,
           clientId: this.clientId,
+          serverName: cleanServerName,
+          hostName: cleanHost,
+          hostHero: tuning.model,
           mode,
           mapId,
         }),
@@ -703,15 +879,18 @@ export class MultiplayerClient {
 
     this.hostSim = new HostRoomSimulator(
       code,
+      cleanServerName,
       this.clientId,
-      name,
+      cleanHost,
       mode,
       mapId,
       tuning,
       team,
       (targetId, type, payload) => this.handleHostEmit(targetId, type, payload),
+      () => this.syncRelayMeta(),
     );
 
+    this.syncRelayMeta();
     this.dispatchEvent('room:joined', this.hostSim.serialize());
     this.scheduleRelayPoll();
   }
@@ -724,7 +903,7 @@ export class MultiplayerClient {
   ): Promise<void> {
     const code = codeRaw.trim().toUpperCase().slice(0, 8);
     if (this.transport === 'ws') {
-      this.sendWs('room:join', { code, name, tuning, team }, true);
+      this.sendWs('room:request', { code, name, tuning, team }, true);
       return;
     }
 
@@ -739,11 +918,22 @@ export class MultiplayerClient {
         if (!resp.ok) {
           const err = (await resp.json().catch(() => ({}))) as { message?: string };
           this.dispatchEvent('room:error', {
-            message: err.message || `Xona kodi "${code}" topilmadi.`,
+            message: err.message || `Server "${code}" topilmadi.`,
           });
           return;
         }
-        const data = (await resp.json()) as { hostId?: string; lastSeq?: number };
+        const data = (await resp.json()) as {
+          hostId?: string;
+          lastSeq?: number;
+          locked?: boolean;
+          status?: string;
+        };
+        if (data.locked || data.status === 'playing') {
+          this.dispatchEvent('room:error', {
+            message: 'Bu server bloklangan — jang boshlangan.',
+          });
+          return;
+        }
         this.relayHostId = String(data.hostId || '');
         if (typeof data.lastSeq === 'number') initialSeq = data.lastSeq;
       } catch {
@@ -761,6 +951,25 @@ export class MultiplayerClient {
       this.relayHostId || undefined,
     );
     this.scheduleRelayPoll();
+  }
+
+  public cancelJoinRequest(): void {
+    if (this.transport === 'ws') {
+      this.sendWs('room:cancel_request', {}, false);
+      return;
+    }
+    if (this.relayCode && !this.hostSim) {
+      this.postRelay('room:cancel_request', {}, this.relayHostId || undefined);
+      this.cleanupRelay();
+    }
+  }
+
+  public respondJoinRequest(requestId: string, accept: boolean): void {
+    if (this.transport === 'ws') {
+      this.sendWs('room:respond', { requestId, accept }, true);
+      return;
+    }
+    this.hostSim?.handleRespondRequest(this.clientId, requestId, accept);
   }
 
   public updateRoom(data: {
@@ -784,7 +993,7 @@ export class MultiplayerClient {
 
   public startRoomMatch(): void {
     if (this.transport === 'ws') {
-      this.sendWs('room:start', {}, true);
+      this.sendWs('room:lock', {}, true);
       return;
     }
     this.hostSim?.startMatch();
@@ -851,6 +1060,7 @@ export class MultiplayerClient {
     this.disposed = true;
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     if (this.pingTimer !== null) clearInterval(this.pingTimer);
+    if (this.directoryPollTimer !== null) clearInterval(this.directoryPollTimer);
     this.cleanupRelay();
     this.bc?.close();
     this.ws?.close();

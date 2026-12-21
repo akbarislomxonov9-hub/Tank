@@ -149,12 +149,19 @@ function spawnForTeam(team: TeamId, idx: number, zoneR: number) {
 
 export class HostRoomSimulator {
   public code: string;
+  public serverName: string;
   public mode: 'duel' | 'squad2' | 'squad4';
   public mapId: ZoneMapId;
   public hostId: string;
   public status: 'waiting' | 'playing' | 'finished' = 'waiting';
+  public locked = false;
   public fillBots: boolean;
   public players = new Map<string, SimPlayer>();
+  public pendingRequests = new Map<
+    string,
+    { id: string; name: string; team: TeamId; tuning: TankTuning; requestedAt: number }
+  >();
+  public createdAt = Date.now();
   private projectiles: SimProjectile[] = [];
   private nextProjId = 1;
   private blueScore = 0;
@@ -172,9 +179,11 @@ export class HostRoomSimulator {
   private tickTimer: number | null = null;
 
   private onEmit: (targetId: string | null, type: string, payload: unknown) => void;
+  private onMetaChange?: () => void;
 
   constructor(
     code: string,
+    serverName: string,
     hostId: string,
     hostName: string,
     mode: MatchMode,
@@ -182,20 +191,25 @@ export class HostRoomSimulator {
     tuning: TankTuning,
     team: TeamId,
     onEmit: (targetId: string | null, type: string, payload: unknown) => void,
+    onMetaChange?: () => void,
   ) {
     this.code = code;
+    const cleanHostName = hostName.replace(/[\r\n\t<>]/g, ' ').trim().slice(0, 18) || 'Komandir';
+    this.serverName =
+      serverName.replace(/[\r\n\t<>]/g, ' ').trim().slice(0, 28) || `${cleanHostName} Arenasi`;
     this.mode = mode === 'squad2' || mode === 'squad4' ? mode : 'duel';
     this.mapId = mapId;
     this.hostId = hostId;
     this.fillBots = this.mode !== 'duel';
     this.targetScore = targetScoreForMode(this.mode);
     this.onEmit = onEmit;
+    this.onMetaChange = onMetaChange;
 
     const cleanTuning = sanitizeTuning(tuning);
     const vitals = computeVitals(cleanTuning);
     this.players.set(hostId, {
       id: hostId,
-      name: hostName.trim().slice(0, 18) || 'Komandir',
+      name: cleanHostName,
       team,
       ready: true,
       isHost: true,
@@ -222,13 +236,34 @@ export class HostRoomSimulator {
     this.tickTimer = window.setInterval(() => this.tick(), 50);
   }
 
+  public getSummary() {
+    const host = this.players.get(this.hostId);
+    const humans = Array.from(this.players.values()).filter((p) => !p.isBot).length;
+    return {
+      code: this.code,
+      serverName: this.serverName,
+      hostName: host?.name || 'Komandir',
+      hostHero: host?.tuning.model || 't90',
+      mode: this.mode,
+      mapId: this.mapId,
+      status: this.status,
+      locked: this.locked,
+      playerCount: humans,
+      maxPlayers: maxPlayersForMode(this.mode),
+      pendingCount: this.pendingRequests.size,
+      createdAt: this.createdAt,
+    };
+  }
+
   public serialize(): RoomState {
     return {
       code: this.code,
+      serverName: this.serverName,
       mode: this.mode,
       mapId: this.mapId,
       hostId: this.hostId,
       status: this.status,
+      locked: this.locked,
       fillBots: this.fillBots,
       blueScore: this.blueScore,
       redScore: this.redScore,
@@ -247,6 +282,7 @@ export class HostRoomSimulator {
         deaths: p.deaths,
         alive: p.alive,
       })),
+      pendingRequests: Array.from(this.pendingRequests.values()),
     };
   }
 
@@ -256,12 +292,15 @@ export class HostRoomSimulator {
     tuningRaw: unknown,
     preferredTeam?: TeamId,
   ): void {
-    if (this.status === 'playing') {
-      this.onEmit(peerId, 'room:error', { message: 'Bu xonada jang allaqachon boshlangan.' });
+    if (this.locked || this.status === 'playing') {
+      this.onEmit(peerId, 'room:error', {
+        message: 'Bu server bloklangan — jang boshlangan.',
+      });
       return;
     }
     if (this.status === 'finished') {
       this.status = 'waiting';
+      this.locked = false;
       for (const [pid, p] of this.players.entries()) {
         if (p.isBot) this.players.delete(pid);
       }
@@ -272,30 +311,100 @@ export class HostRoomSimulator {
     );
     const maxTotal = maxPlayersForMode(this.mode);
     if (humanPlayers.length >= maxTotal) {
-      this.onEmit(peerId, 'room:error', { message: "Xona to'lib bo'lgan." });
+      this.onEmit(peerId, 'room:error', { message: "Server to'lib bo'lgan va bloklangan." });
       return;
     }
 
+    if (this.players.has(peerId)) {
+      this.onEmit(peerId, 'room:joined', this.serialize());
+      return;
+    }
+
+    const cleanName = String(name || 'Jangchi').replace(/[\r\n\t<>]/g, ' ').trim().slice(0, 18) || 'Jangchi';
     const cleanTuning = sanitizeTuning(tuningRaw);
-    const vitals = computeVitals(cleanTuning);
+    const reqObj = {
+      id: peerId,
+      name: cleanName,
+      team: preferredTeam === 'red' ? ('red' as TeamId) : ('blue' as TeamId),
+      tuning: cleanTuning,
+      requestedAt: Date.now(),
+    };
+    this.pendingRequests.set(peerId, reqObj);
+
+    const host = this.players.get(this.hostId);
+    this.onEmit(peerId, 'room:pending', {
+      code: this.code,
+      serverName: this.serverName,
+      hostName: host?.name || 'Host',
+      mode: this.mode,
+    });
+    this.onEmit(this.hostId, 'room:join_request', {
+      code: this.code,
+      serverName: this.serverName,
+      mode: this.mode,
+      request: reqObj,
+    });
+    this.onEmit(null, 'room:state', this.serialize());
+    this.onMetaChange?.();
+  }
+
+  public handleCancelRequest(peerId: string): void {
+    if (!this.pendingRequests.delete(peerId)) return;
+    this.onEmit(null, 'room:state', this.serialize());
+    this.onMetaChange?.();
+  }
+
+  public handleRespondRequest(senderId: string, requestId: string, accept: boolean): void {
+    if (senderId !== this.hostId) return;
+    const reqObj = this.pendingRequests.get(requestId);
+    if (!reqObj) return;
+    this.pendingRequests.delete(requestId);
+
+    const host = this.players.get(this.hostId);
+    if (!accept) {
+      this.onEmit(requestId, 'room:rejected', {
+        code: this.code,
+        serverName: this.serverName,
+        message: `${host?.name || 'Server egasi'} so‘rovingizni rad etdi.`,
+      });
+      this.onEmit(null, 'room:state', this.serialize());
+      this.onMetaChange?.();
+      return;
+    }
+
+    const humanPlayers = Array.from(this.players.values()).filter((p) => !p.isBot);
+    const maxTotal = maxPlayersForMode(this.mode);
+    if (this.locked || this.status === 'playing' || humanPlayers.length >= maxTotal) {
+      this.onEmit(requestId, 'room:rejected', {
+        code: this.code,
+        serverName: this.serverName,
+        message: "Server allaqachon to'lgan va bloklangan.",
+      });
+      this.onEmit(null, 'room:state', this.serialize());
+      this.onMetaChange?.();
+      return;
+    }
+
     const maxPerTeam = maxTotal / 2;
     const blueCnt = humanPlayers.filter((p) => p.team === 'blue').length;
     const redCnt = humanPlayers.filter((p) => p.team === 'red').length;
 
     let team: TeamId = 'blue';
-    if (preferredTeam === 'blue' && blueCnt < maxPerTeam) team = 'blue';
-    else if (preferredTeam === 'red' && redCnt < maxPerTeam) team = 'red';
+    if (this.mode === 'duel') team = blueCnt === 0 ? 'blue' : 'red';
+    else if (reqObj.team === 'blue' && blueCnt < maxPerTeam) team = 'blue';
+    else if (reqObj.team === 'red' && redCnt < maxPerTeam) team = 'red';
     else if (blueCnt < maxPerTeam && blueCnt <= redCnt) team = 'blue';
-    else if (redCnt < maxPerTeam) team = 'red';
+    else team = 'red';
 
-    this.players.set(peerId, {
-      id: peerId,
-      name: String(name || 'Jangchi').trim().slice(0, 18) || 'Jangchi',
+    const vitals = computeVitals(reqObj.tuning);
+    this.players.set(reqObj.id, {
+      id: reqObj.id,
+      name: reqObj.name,
       team,
       ready: true,
-      isHost: peerId === this.hostId,
+      isHost: false,
       isBot: false,
-      tuning: cleanTuning,
+      tuning: reqObj.tuning,
       x: 0,
       z: 0,
       hullYaw: 0,
@@ -315,14 +424,23 @@ export class HostRoomSimulator {
     });
 
     const state = this.serialize();
-    this.onEmit(peerId, 'room:joined', state);
+    this.onEmit(reqObj.id, 'room:joined', state);
     this.onEmit(null, 'room:state', state);
+
+    const updatedHumans = Array.from(this.players.values()).filter((p) => !p.isBot).length;
+    if (this.mode === 'duel' || updatedHumans >= maxTotal) {
+      this.startMatch();
+    } else {
+      this.onMetaChange?.();
+    }
   }
 
   public handlePeerLeave(peerId: string): void {
-    if (!this.players.has(peerId)) return;
-    this.players.delete(peerId);
+    const removedPending = this.pendingRequests.delete(peerId);
+    const removedPlayer = this.players.delete(peerId);
+    if (!removedPending && !removedPlayer) return;
     this.onEmit(null, 'room:state', this.serialize());
+    this.onMetaChange?.();
   }
 
   public handleRoomUpdate(
@@ -380,6 +498,7 @@ export class HostRoomSimulator {
     }
 
     this.onEmit(null, 'room:state', this.serialize());
+    this.onMetaChange?.();
   }
 
   public startMatch(): void {
@@ -482,6 +601,16 @@ export class HostRoomSimulator {
     }
 
     this.status = 'playing';
+    this.locked = true;
+    for (const [reqId] of this.pendingRequests.entries()) {
+      this.onEmit(reqId, 'room:rejected', {
+        code: this.code,
+        serverName: this.serverName,
+        message: 'Server bloklandi — jang boshlandi.',
+      });
+    }
+    this.pendingRequests.clear();
+    this.onMetaChange?.();
     this.projectiles = [];
     this.blueScore = 0;
     this.redScore = 0;

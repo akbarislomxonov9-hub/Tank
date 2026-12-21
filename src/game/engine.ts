@@ -19,6 +19,7 @@ import {
 import { createProceduralTextures, ProceduralTextures } from './textures';
 import {
   CameraMode,
+  CAMO_LIST,
   DEFAULT_TUNING,
   EnemyKind,
   FACTION_INFO,
@@ -38,6 +39,7 @@ import {
   ZONE_MAPS,
   ZoneMapId,
 } from './types';
+import { executeServerCode, ServerCodeApi } from './serverCodes';
 
 interface Projectile {
   active: boolean;
@@ -259,6 +261,17 @@ export class ArenaGameEngine {
   private zoneTimer = 28;
   private zonePhase = 1;
   private outsideZone = false;
+
+  // Server Console Code Modifiers
+  private consoleOpen = false;
+  private godMode = false;
+  private speedMult = 1;
+  private damageMult = 1;
+  private fireRateMult = 1;
+  private infiniteAbilities = false;
+  private tripleShotOverride = false;
+  private zoneFrozen = false;
+  private tankScale = 1;
 
   // Solo spawning
   private spawnQueue: EnemyKind[] = [];
@@ -577,7 +590,285 @@ export class ArenaGameEngine {
       stickerTex,
     );
     this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
+    this.playerRig.root.scale.setScalar(this.tankScale);
     this.scene.add(this.playerRig.root);
+  }
+
+  public setConsoleOpen(open: boolean): void {
+    this.consoleOpen = open;
+    if (open) {
+      this.mouseDown = false;
+      this.keys.clear();
+    }
+  }
+
+  public executeConsoleCode(rawCode: string): { ok: boolean; code: string; message: string } {
+    const api: ServerCodeApi = {
+      toggleGodMode: () => {
+        this.godMode = !this.godMode;
+        if (this.godMode) this.hp = this.maxHp;
+        this.emitHud(true);
+        return this.godMode;
+      },
+      restoreFullHp: () => {
+        this.hp = this.maxHp;
+        this.emitHud(true);
+        return Math.round(this.hp);
+      },
+      restoreFullShield: () => {
+        this.shield = this.maxShield;
+        this.emitHud(true);
+        return Math.round(this.shield);
+      },
+      setDamageMult: (m) => {
+        this.damageMult = m;
+        return this.damageMult;
+      },
+      getDamageMult: () => this.damageMult,
+      setFireRateMult: (m) => {
+        this.fireRateMult = m;
+        return this.fireRateMult;
+      },
+      getFireRateMult: () => this.fireRateMult,
+      toggleTripleShot: () => {
+        this.tripleShotOverride = !this.tripleShotOverride;
+        return this.tripleShotOverride;
+      },
+      toggleInfiniteAbilities: () => {
+        this.infiniteAbilities = !this.infiniteAbilities;
+        if (this.infiniteAbilities) {
+          this.dashCooldown = 0;
+          this.smokeCooldown = 0;
+          this.shockwaveCooldown = 0;
+        }
+        this.emitHud(true);
+        return this.infiniteAbilities;
+      },
+      activateOverdrive: (seconds) => {
+        this.overdriveTimer = Math.max(this.overdriveTimer, seconds);
+        soundEngine.playPickup();
+        this.emitHud(true);
+      },
+      resetCooldowns: () => {
+        this.dashCooldown = 0;
+        this.smokeCooldown = 0;
+        this.shockwaveCooldown = 0;
+        soundEngine.playPickup();
+        this.emitHud(true);
+      },
+      setSpeedMult: (m) => {
+        this.speedMult = m;
+        return this.speedMult;
+      },
+      getSpeedMult: () => this.speedMult,
+      setTankScale: (s) => {
+        this.tankScale = s;
+        if (this.playerRig) this.playerRig.root.scale.setScalar(s);
+        return this.tankScale;
+      },
+      resetTankMods: () => {
+        this.speedMult = 1;
+        this.tankScale = 1;
+        if (this.playerRig) this.playerRig.root.scale.setScalar(1);
+      },
+      switchTankModel: (model) => {
+        const spec = PRO_TANKS.find((p) => p.id === model) || PRO_TANKS[0];
+        this.tuning = { ...this.tuning, model: spec.id, hull: spec.defaultHull, gun: spec.defaultGun };
+        this.rebuildPlayerTank();
+        this.maxHp = this.computeBaseMaxHp();
+        this.hp = Math.min(this.maxHp, this.hp + 30);
+        this.persistProfile();
+        this.emitHud(true);
+        return spec.name;
+      },
+      cycleSpecialTank: () => {
+        const next = this.tuning.model === 'k2' ? 'terminator' : 'k2';
+        return api.switchTankModel(next);
+      },
+      switchGun: (gun) => {
+        this.tuning = { ...this.tuning, gun };
+        this.rebuildPlayerTank();
+        this.persistProfile();
+        return gun === 'siege152' ? '152mm Siege' : gun === 'twin40' ? '40mm Qo‘shaloq' : '120mm Silliq';
+      },
+      switchCamo: (camo) => {
+        this.tuning = { ...this.tuning, camo };
+        this.rebuildPlayerTank();
+        this.persistProfile();
+        return CAMO_LIST.find((c) => c.id === camo)?.name || camo;
+      },
+      cycleStealthCamo: () => {
+        const next = this.tuning.camo === 'arctic' ? 'obsidian' : 'arctic';
+        return api.switchCamo(next);
+      },
+      enableAllTuningModules: () => {
+        this.tuning = {
+          ...this.tuning,
+          eraArmor: true,
+          smokeLaunchers: true,
+          fuelDrums: true,
+          roofMg: true,
+          laserSight: true,
+        };
+        this.rebuildPlayerTank();
+        this.maxHp = this.computeBaseMaxHp();
+        this.hp = this.maxHp;
+        this.persistProfile();
+        this.emitHud(true);
+      },
+      maxAllUpgrades: () => {
+        this.upgrades = { armor: 8, cannon: 8, engine: 6, shield: 6 };
+        this.maxHp = this.computeBaseMaxHp() + 7 * 40;
+        this.hp = this.maxHp;
+        this.maxShield = 50 + 5 * 22;
+        this.shield = this.maxShield;
+        this.emitHud(true);
+      },
+      spawnCheatEnemy: (kind) => {
+        if (this.mode !== 'solo' || this.phase !== 'playing') return false;
+        this.spawnSoloEnemy(kind);
+        this.emitHud(true);
+        return true;
+      },
+      killAllEnemies: () => {
+        const count = this.soloEnemies.length;
+        for (let i = this.soloEnemies.length - 1; i >= 0; i--) {
+          const e = this.soloEnemies[i];
+          this.damageSoloEnemy(e, e.hp + 9999, 'Server Kod');
+        }
+        this.spawnQueue = [];
+        this.emitHud(true);
+        return count;
+      },
+      skipToNextWave: () => {
+        if (this.mode !== 'solo') return 0;
+        for (const e of this.soloEnemies) this.scene.remove(e.rig.root);
+        this.soloEnemies = [];
+        this.wave += 1;
+        if (this.wave > this.bestWave) {
+          this.bestWave = this.wave;
+          this.persistProfile();
+        }
+        this.restoreBarrels();
+        this.phase = 'playing';
+        this.beginSoloWave(this.wave);
+        this.emitHud(true);
+        return this.wave;
+      },
+      detonateAllBarrels: () => {
+        let count = 0;
+        for (const obs of this.obstacles) {
+          if (obs.isBarrel && !obs.exploded) {
+            this.detonateBarrel(obs);
+            count++;
+          }
+        }
+        return count;
+      },
+      restoreAllBarrels: () => {
+        let count = 0;
+        for (const obs of this.obstacles) {
+          if (obs.isBarrel) {
+            if (obs.exploded) count++;
+            obs.exploded = false;
+            obs.hp = obs.maxHp;
+            obs.mesh.visible = true;
+          }
+        }
+        return count;
+      },
+      addCredits: (amount) => {
+        this.credits += amount;
+        soundEngine.playPickup();
+        this.emitHud(true);
+        return this.credits;
+      },
+      spawnLootShower: () => {
+        if (this.phase === 'menu' || this.phase === 'lobby') return 0;
+        const kinds: ('credit' | 'heal' | 'shield' | 'overdrive')[] = [
+          'credit',
+          'heal',
+          'shield',
+          'overdrive',
+          'credit',
+          'heal',
+        ];
+        kinds.forEach((k, idx) => {
+          const ang = (idx / kinds.length) * Math.PI * 2;
+          this.spawnPickup(
+            k,
+            this.playerX + Math.cos(ang) * 7,
+            this.playerZ + Math.sin(ang) * 7,
+            k === 'credit' ? 60 : k === 'overdrive' ? 12 : 45,
+          );
+        });
+        soundEngine.playPickup();
+        return kinds.length;
+      },
+      switchMap: (mapId) => {
+        this.setMap(mapId);
+        return ZONE_MAPS[mapId].name;
+      },
+      toggleZoneFreeze: () => {
+        this.zoneFrozen = !this.zoneFrozen;
+        return this.zoneFrozen;
+      },
+      expandZoneFull: () => {
+        this.zoneRadius = ARENA_RADIUS;
+        this.targetZoneRadius = ARENA_RADIUS;
+        this.zoneTimer = 60;
+        this.outsideZone = false;
+        this.emitHud(true);
+      },
+      teleportTo: (x, z, label) => {
+        this.playerX = x;
+        this.playerZ = z;
+        this.playerVx = 0;
+        this.playerVz = 0;
+        this.playerRig.root.position.set(x, 0, z);
+        this.spawnBurst(x, 1.2, z, 0x38bdf8, 18, 9);
+        this.showAnnouncement(`TELEPORT: ${label.toUpperCase()}`);
+        this.emitHud(true);
+      },
+      teleportRandomSafe: () => {
+        const ang = Math.random() * Math.PI * 2;
+        const r = Math.min(this.zoneRadius * 0.55, 110);
+        const nx = this.zoneCenterX + Math.cos(ang) * r;
+        const nz = this.zoneCenterZ + Math.sin(ang) * r;
+        api.teleportTo(nx, nz, 'Xavfsiz nuqta');
+        return { x: nx, z: nz };
+      },
+      setCamera: (mode) => {
+        this.cameraMode = mode;
+        this.emitHud(true);
+      },
+      toggleAutoAim: () => {
+        this.autoAim = !this.autoAim;
+        this.emitHud(true);
+        return this.autoAim;
+      },
+      switchFaction: (team) => {
+        this.setFaction(team);
+        return FACTION_INFO[team].name;
+      },
+      resetAllServerCodes: () => {
+        this.godMode = false;
+        this.speedMult = 1;
+        this.damageMult = 1;
+        this.fireRateMult = 1;
+        this.infiniteAbilities = false;
+        this.tripleShotOverride = false;
+        this.zoneFrozen = false;
+        this.tankScale = 1;
+        if (this.playerRig) this.playerRig.root.scale.setScalar(1);
+        this.emitHud(true);
+      },
+    };
+    const res = executeServerCode(rawCode, api);
+    if (res.ok) {
+      this.showAnnouncement(`[${res.code}] ${res.message}`);
+    }
+    return res;
   }
 
   public setRotatedPortrait(rotated: boolean): void {
@@ -646,8 +937,6 @@ export class ArenaGameEngine {
     this.keys.add(e.code);
 
     if (e.code === 'Escape') {
-      if (this.phase === 'playing' && this.mode === 'solo') this.pauseGame();
-      else if (this.phase === 'paused') this.resumeGame();
       return;
     }
 
@@ -1151,9 +1440,9 @@ export class ArenaGameEngine {
   }
 
   public triggerDash(): void {
-    if (this.phase !== 'playing' || !this.myAlive || this.dashCooldown > 0) return;
+    if (this.phase !== 'playing' || !this.myAlive || (!this.infiniteAbilities && this.dashCooldown > 0)) return;
     const drumBonus = this.tuning.fuelDrums ? 0.82 : 1.0;
-    this.dashCooldown = this.dashMaxCooldown * drumBonus;
+    this.dashCooldown = this.infiniteAbilities ? 0 : this.dashMaxCooldown * drumBonus;
     this.dashTimer = this.tuning.fuelDrums ? 0.28 : 0.22;
     this.invulnTimer = Math.max(this.invulnTimer, 0.34);
 
@@ -1181,8 +1470,8 @@ export class ArenaGameEngine {
   }
 
   public triggerSmoke(): void {
-    if (this.phase !== 'playing' || !this.myAlive || this.smokeCooldown > 0) return;
-    this.smokeCooldown = this.smokeMaxCooldown;
+    if (this.phase !== 'playing' || !this.myAlive || (!this.infiniteAbilities && this.smokeCooldown > 0)) return;
+    this.smokeCooldown = this.infiniteAbilities ? 0 : this.smokeMaxCooldown;
     soundEngine.playSmoke();
     this.invulnTimer = Math.max(this.invulnTimer, 0.85);
 
@@ -1200,8 +1489,8 @@ export class ArenaGameEngine {
   }
 
   public triggerShockwave(): void {
-    if (this.phase !== 'playing' || !this.myAlive || this.shockwaveCooldown > 0) return;
-    this.shockwaveCooldown = this.shockwaveMaxCooldown;
+    if (this.phase !== 'playing' || !this.myAlive || (!this.infiniteAbilities && this.shockwaveCooldown > 0)) return;
+    this.shockwaveCooldown = this.infiniteAbilities ? 0 : this.shockwaveMaxCooldown;
     soundEngine.playShockwave();
     this.cameraShake = Math.max(this.cameraShake, 0.48);
     this.spawnShockwaveVisual(this.playerX, this.playerZ, 15, 0xf59e0b);
@@ -1404,6 +1693,7 @@ export class ArenaGameEngine {
     this.reticleMesh.visible = this.phase === 'playing' && this.myAlive && this.cameraMode !== 'commander';
 
     if (this.phase !== 'playing') return;
+    if (this.consoleOpen && this.mode === 'solo') return;
 
     if (this.announcementTimer > 0) {
       this.announcementTimer -= dt;
@@ -1471,15 +1761,17 @@ export class ArenaGameEngine {
   }
 
   private updateSoloZone(dt: number): void {
-    this.zoneTimer -= dt;
-    if (this.zoneTimer <= 0) {
-      if (this.zoneRadius > this.targetZoneRadius) {
-        this.zoneRadius = Math.max(this.targetZoneRadius, this.zoneRadius - 11 * dt);
-      } else if (this.zonePhase < 4) {
-        this.zonePhase += 1;
-        this.targetZoneRadius = Math.max(30, this.targetZoneRadius - 42);
-        this.zoneTimer = 30;
-        this.showAnnouncement(`XAVFSIZ ZONA KICHRAYMOQDA (${this.zonePhase}-FAZA)!`);
+    if (!this.zoneFrozen) {
+      this.zoneTimer -= dt;
+      if (this.zoneTimer <= 0) {
+        if (this.zoneRadius > this.targetZoneRadius) {
+          this.zoneRadius = Math.max(this.targetZoneRadius, this.zoneRadius - 11 * dt);
+        } else if (this.zonePhase < 4) {
+          this.zonePhase += 1;
+          this.targetZoneRadius = Math.max(30, this.targetZoneRadius - 42);
+          this.zoneTimer = 30;
+          this.showAnnouncement(`XAVFSIZ ZONA KICHRAYMOQDA (${this.zonePhase}-FAZA)!`);
+        }
       }
     }
 
@@ -1500,7 +1792,8 @@ export class ArenaGameEngine {
   private updatePlayer(dt: number, elapsed: number): void {
     const spec = PRO_TANKS.find((t) => t.id === (this.tuning.model || 't90')) || PRO_TANKS[0];
     const hullBonus = this.tuning.hull === 'scout' ? 3.2 : this.tuning.hull === 'heavy' ? -2.2 : 0;
-    const moveSpeed = 14.5 + hullBonus + spec.speedBonus + (this.upgrades.engine - 1) * 1.45;
+    const moveSpeed =
+      (14.5 + hullBonus + spec.speedBonus + (this.upgrades.engine - 1) * 1.45) * this.speedMult;
 
     let mx =
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
@@ -1670,11 +1963,17 @@ export class ArenaGameEngine {
       bSpeed = 74;
     }
 
-    baseRate = Math.max(0.13, (baseRate - (this.upgrades.cannon - 1) * 0.025) / spec.fireRateMult);
+    baseRate = Math.max(
+      0.06,
+      (baseRate - (this.upgrades.cannon - 1) * 0.025) / (spec.fireRateMult * this.fireRateMult),
+    );
     this.currentFireRate = overdrive ? baseRate * 0.55 : baseRate;
     this.fireTimer = this.currentFireRate;
     const dmg = Math.round(
-      (baseDmg + (this.upgrades.cannon - 1) * 10) * spec.dmgMult * (overdrive ? 1.25 : 1),
+      (baseDmg + (this.upgrades.cannon - 1) * 10) *
+        spec.dmgMult *
+        this.damageMult *
+        (overdrive ? 1.25 : 1),
     );
 
     this.barrelToggle = (this.barrelToggle + 1) % this.playerRig.muzzles.length;
@@ -1698,7 +1997,7 @@ export class ArenaGameEngine {
       return;
     }
 
-    const spread = this.upgrades.cannon >= 3 ? [-0.075, 0, 0.075] : [0];
+    const spread = this.upgrades.cannon >= 3 || this.tripleShotOverride ? [-0.075, 0, 0.075] : [0];
     for (const off of spread) {
       const a = this.turretYaw + off;
       this.spawnProjectile(
@@ -2148,7 +2447,7 @@ export class ArenaGameEngine {
   }
 
   private damagePlayer(amount: number): void {
-    if (this.invulnTimer > 0 || this.phase !== 'playing') return;
+    if (this.godMode || this.invulnTimer > 0 || this.phase !== 'playing') return;
     this.shieldRegenDelay = 3.2;
     this.cameraShake = Math.max(this.cameraShake, 0.28);
 

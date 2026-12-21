@@ -120,14 +120,26 @@ interface ServerProjectile {
   weapon: string;
 }
 
+interface PendingJoinRequest {
+  id: string;
+  name: string;
+  team: TeamId;
+  tuning: TankTuning;
+  requestedAt: number;
+  ws: WebSocket;
+}
+
 interface ServerRoom {
   code: string;
+  serverName: string;
   mode: MatchMode;
   mapId: ZoneMapId;
   hostId: string;
   status: 'waiting' | 'playing' | 'finished';
+  locked: boolean;
   fillBots: boolean;
   players: Map<string, PlayerRuntime>;
+  pendingRequests: Map<string, PendingJoinRequest>;
   projectiles: ServerProjectile[];
   nextProjId: number;
   blueScore: number;
@@ -142,9 +154,12 @@ interface ServerRoom {
   zoneTimer: number;
   zonePhase: number;
   lastTick: number;
+  createdAt: number;
 }
 
 const rooms = new Map<string, ServerRoom>();
+const clientPendingRoom = new Map<string, string>();
+let activeWss: WebSocketServer | null = null;
 
 function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -220,13 +235,20 @@ function sanitizeTuning(raw: unknown): TankTuning {
   };
 }
 
+function sanitizeServerName(raw: unknown, fallback: string): string {
+  const clean = String(raw || '').replace(/[\r\n\t<>]/g, ' ').trim().slice(0, 28);
+  return clean || fallback;
+}
+
 function serializeRoom(room: ServerRoom) {
   return {
     code: room.code,
+    serverName: room.serverName,
     mode: room.mode,
     mapId: room.mapId,
     hostId: room.hostId,
     status: room.status,
+    locked: room.locked,
     fillBots: room.fillBots,
     blueScore: room.blueScore,
     redScore: room.redScore,
@@ -245,7 +267,64 @@ function serializeRoom(room: ServerRoom) {
       deaths: p.deaths,
       alive: p.alive,
     })),
+    pendingRequests: Array.from(room.pendingRequests.values()).map((r) => ({
+      id: r.id,
+      name: r.name,
+      team: r.team,
+      tuning: r.tuning,
+      requestedAt: r.requestedAt,
+    })),
   };
+}
+
+function serializeServerList() {
+  const list = Array.from(rooms.values()).map((room) => {
+    const host = room.players.get(room.hostId);
+    const humans = Array.from(room.players.values()).filter((p) => !p.isBot).length;
+    return {
+      code: room.code,
+      serverName: room.serverName,
+      hostName: host?.name || 'Komandir',
+      hostHero: host?.tuning.model || 't90',
+      mode: room.mode,
+      mapId: room.mapId,
+      status: room.status,
+      locked: room.locked,
+      playerCount: humans,
+      maxPlayers: maxPlayersForMode(room.mode),
+      pendingCount: room.pendingRequests.size,
+      createdAt: room.createdAt,
+    };
+  });
+  list.sort((a, b) => Number(a.locked) - Number(b.locked) || b.createdAt - a.createdAt);
+  return list;
+}
+
+function broadcastRoomsList(): void {
+  if (!activeWss) return;
+  const msg = JSON.stringify({
+    type: 'rooms:list',
+    payload: { servers: serializeServerList() },
+  });
+  for (const client of activeWss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(msg);
+    }
+  }
+}
+
+function rejectAllPending(room: ServerRoom, reason: string): void {
+  for (const [reqId, req] of room.pendingRequests.entries()) {
+    sendToClient(req.ws, 'room:rejected', {
+      code: room.code,
+      serverName: room.serverName,
+      message: reason,
+    });
+    if (clientPendingRoom.get(reqId) === room.code) {
+      clientPendingRoom.delete(reqId);
+    }
+  }
+  room.pendingRequests.clear();
 }
 
 function broadcastRoom(room: ServerRoom, type: string, payload: unknown): void {
@@ -363,6 +442,8 @@ function startMatch(room: ServerRoom): void {
   }
 
   room.status = 'playing';
+  room.locked = true;
+  rejectAllPending(room, 'Server bloklandi — jang boshlandi.');
   room.projectiles = [];
   room.blueScore = 0;
   room.redScore = 0;
@@ -426,6 +507,7 @@ function startMatch(room: ServerRoom): void {
     zoneTimer: room.zoneTimer,
     players: playersSnap,
   });
+  broadcastRoomsList();
 }
 
 function tickRooms(): void {
@@ -731,20 +813,26 @@ async function bootstrapServer() {
     );
   });
 
+  app.get('/api/rooms', (_req, res) => {
+    res.json({ ok: true, servers: serializeServerList() });
+  });
+
   app.get('/api/rooms/:code', (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase().slice(0, 8);
     const room = rooms.get(code);
     if (!room) {
-      res.status(404).json({ exists: false, message: `Xona kodi "${code}" topilmadi.` });
+      res.status(404).json({ exists: false, message: `Server "${code}" topilmadi.` });
       return;
     }
     const humans = Array.from(room.players.values()).filter((p) => !p.isBot).length;
     res.json({
       exists: true,
       code: room.code,
+      serverName: room.serverName,
       mode: room.mode,
       mapId: room.mapId,
       status: room.status,
+      locked: room.locked,
       playerCount: humans,
       maxPlayers: maxPlayersForMode(room.mode),
     });
@@ -752,12 +840,47 @@ async function bootstrapServer() {
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
+  activeWss = wss;
+  const socketRoomMap = new Map<string, string>();
 
   wss.on('connection', (ws) => {
     const clientId = `p_${Math.random().toString(36).slice(2, 10)}`;
-    let currentRoomCode: string | null = null;
+
+    const cleanupClientPending = () => {
+      const prevPend = clientPendingRoom.get(clientId);
+      if (prevPend && rooms.has(prevPend)) {
+        const pr = rooms.get(prevPend)!;
+        if (pr.pendingRequests.delete(clientId)) {
+          broadcastRoom(pr, 'room:state', serializeRoom(pr));
+          broadcastRoomsList();
+        }
+      }
+      clientPendingRoom.delete(clientId);
+    };
+
+    const leaveCurrentRoom = () => {
+      const code = socketRoomMap.get(clientId);
+      if (!code) return;
+      socketRoomMap.delete(clientId);
+      const room = rooms.get(code);
+      if (!room) return;
+      room.players.delete(clientId);
+      const remainingHumans = Array.from(room.players.values()).filter((p) => !p.isBot);
+      if (remainingHumans.length === 0) {
+        rejectAllPending(room, 'Server egasi chiqib ketdi.');
+        rooms.delete(code);
+      } else {
+        if (room.hostId === clientId) {
+          room.hostId = remainingHumans[0].id;
+          remainingHumans[0].isHost = true;
+        }
+        broadcastRoom(room, 'room:state', serializeRoom(room));
+      }
+      broadcastRoomsList();
+    };
 
     sendToClient(ws, 'session:init', { clientId });
+    sendToClient(ws, 'rooms:list', { servers: serializeServerList() });
 
     ws.on('message', (raw) => {
       let msg: { type?: string; payload?: Record<string, unknown> };
@@ -774,12 +897,14 @@ async function bootstrapServer() {
 
       const payload = msg.payload || {};
 
+      if (msg.type === 'rooms:get') {
+        sendToClient(ws, 'rooms:list', { servers: serializeServerList() });
+        return;
+      }
+
       if (msg.type === 'room:create') {
-        if (currentRoomCode && rooms.has(currentRoomCode)) {
-          const old = rooms.get(currentRoomCode)!;
-          old.players.delete(clientId);
-          if (old.players.size === 0) rooms.delete(currentRoomCode);
-        }
+        cleanupClientPending();
+        leaveCurrentRoom();
 
         const modeRaw = String(payload.mode || 'duel');
         const mode: MatchMode =
@@ -790,19 +915,23 @@ async function bootstrapServer() {
             ? mapRaw
             : 'erangel';
         const team: TeamId = payload.team === 'red' ? 'red' : 'blue';
-        const name = String(payload.name || 'Komandir').trim().slice(0, 18) || 'Komandir';
+        const name = sanitizeServerName(payload.name, 'Komandir').slice(0, 18);
+        const serverName = sanitizeServerName(payload.serverName, `${name} Arenasi`);
         const tuning = sanitizeTuning(payload.tuning);
         const code = generateRoomCode();
         const vitals = computeTankVitals(tuning);
 
         const room: ServerRoom = {
           code,
+          serverName,
           mode,
           mapId,
           hostId: clientId,
           status: 'waiting',
+          locked: false,
           fillBots: mode !== 'duel',
           players: new Map(),
+          pendingRequests: new Map(),
           projectiles: [],
           nextProjId: 1,
           blueScore: 0,
@@ -817,6 +946,7 @@ async function bootstrapServer() {
           zoneTimer: 34,
           zonePhase: 1,
           lastTick: Date.now(),
+          createdAt: Date.now(),
         };
 
         room.players.set(clientId, {
@@ -847,41 +977,35 @@ async function bootstrapServer() {
         });
 
         rooms.set(code, room);
-        currentRoomCode = code;
+        socketRoomMap.set(clientId, code);
         sendToClient(ws, 'room:joined', serializeRoom(room));
+        broadcastRoomsList();
         return;
       }
 
-      if (msg.type === 'room:join') {
+      if (msg.type === 'room:request' || msg.type === 'room:join') {
         const code = String(payload.code || '').trim().toUpperCase().slice(0, 8);
         if (!code || code.length < 4) {
-          sendToClient(ws, 'room:error', { message: 'To‘g‘ri xona kodini kiriting.' });
+          sendToClient(ws, 'room:error', { message: 'To‘g‘ri server kodini kiriting.' });
           return;
         }
         const room = rooms.get(code);
         if (!room) {
-          sendToClient(ws, 'room:error', { message: `Xona kodi "${code}" topilmadi.` });
+          sendToClient(ws, 'room:error', { message: `Server "${code}" topilmadi.` });
           return;
         }
-        if (room.status === 'playing') {
-          sendToClient(ws, 'room:error', { message: 'Bu xonada jang allaqachon boshlangan.' });
+        if (room.locked || room.status === 'playing') {
+          sendToClient(ws, 'room:error', {
+            message: 'Bu server bloklangan — jang boshlangan.',
+          });
           return;
         }
         if (room.status === 'finished') {
-          // Reset completed room back to lobby so invited players can start a rematch
           room.status = 'waiting';
+          room.locked = false;
           for (const [pid, p] of room.players.entries()) {
             if (p.isBot) room.players.delete(pid);
           }
-        }
-
-        // Leave previous room cleanly if switching rooms
-        if (currentRoomCode && currentRoomCode !== code && rooms.has(currentRoomCode)) {
-          const old = rooms.get(currentRoomCode)!;
-          old.players.delete(clientId);
-          const remOld = Array.from(old.players.values()).filter((p) => !p.isBot);
-          if (remOld.length === 0) rooms.delete(currentRoomCode);
-          else broadcastRoom(old, 'room:state', serializeRoom(old));
         }
 
         const humanPlayers = Array.from(room.players.values()).filter(
@@ -889,39 +1013,131 @@ async function bootstrapServer() {
         );
         const maxTotal = maxPlayersForMode(room.mode);
         if (humanPlayers.length >= maxTotal) {
-          sendToClient(ws, 'room:error', { message: "Xona to'lib bo'lgan." });
+          sendToClient(ws, 'room:error', { message: "Server to'lib bo'lgan va bloklangan." });
           return;
         }
 
-        const name = String(payload.name || 'Jangchi').trim().slice(0, 18) || 'Jangchi';
+        if (room.players.has(clientId)) {
+          sendToClient(ws, 'room:joined', serializeRoom(room));
+          return;
+        }
+
+        cleanupClientPending();
+        const name = sanitizeServerName(payload.name, 'Jangchi').slice(0, 18);
         const tuning = sanitizeTuning(payload.tuning);
-        const vitals = computeTankVitals(tuning);
+        const preferredTeam: TeamId = payload.team === 'red' ? 'red' : 'blue';
+
+        const reqObj: PendingJoinRequest = {
+          id: clientId,
+          name,
+          team: preferredTeam,
+          tuning,
+          requestedAt: Date.now(),
+          ws,
+        };
+        room.pendingRequests.set(clientId, reqObj);
+        clientPendingRoom.set(clientId, code);
+
+        const host = room.players.get(room.hostId);
+        sendToClient(ws, 'room:pending', {
+          code: room.code,
+          serverName: room.serverName,
+          hostName: host?.name || 'Host',
+          mode: room.mode,
+        });
+
+        if (host?.ws) {
+          sendToClient(host.ws, 'room:join_request', {
+            code: room.code,
+            serverName: room.serverName,
+            mode: room.mode,
+            request: {
+              id: reqObj.id,
+              name: reqObj.name,
+              team: reqObj.team,
+              tuning: reqObj.tuning,
+              requestedAt: reqObj.requestedAt,
+            },
+          });
+        }
+        broadcastRoom(room, 'room:state', serializeRoom(room));
+        broadcastRoomsList();
+        return;
+      }
+
+      if (msg.type === 'room:cancel_request') {
+        cleanupClientPending();
+        return;
+      }
+
+      const currentRoomCode = socketRoomMap.get(clientId);
+      if (!currentRoomCode || !rooms.has(currentRoomCode)) return;
+      const room = rooms.get(currentRoomCode)!;
+      const member = room.players.get(clientId);
+      if (!member) return;
+
+      if (msg.type === 'room:respond') {
+        if (!member.isHost) return;
+        const requestId = String(payload.requestId || '');
+        const accept = Boolean(payload.accept);
+        const reqObj = room.pendingRequests.get(requestId);
+        if (!reqObj) return;
+
+        room.pendingRequests.delete(requestId);
+        if (clientPendingRoom.get(requestId) === room.code) {
+          clientPendingRoom.delete(requestId);
+        }
+
+        if (!accept) {
+          sendToClient(reqObj.ws, 'room:rejected', {
+            code: room.code,
+            serverName: room.serverName,
+            message: `${member.name} so‘rovingizni rad etdi.`,
+          });
+          broadcastRoom(room, 'room:state', serializeRoom(room));
+          broadcastRoomsList();
+          return;
+        }
+
+        const humanPlayers = Array.from(room.players.values()).filter((p) => !p.isBot);
+        const maxTotal = maxPlayersForMode(room.mode);
+        if (room.locked || room.status === 'playing' || humanPlayers.length >= maxTotal) {
+          sendToClient(reqObj.ws, 'room:rejected', {
+            code: room.code,
+            serverName: room.serverName,
+            message: "Server allaqachon to'lgan va bloklangan.",
+          });
+          broadcastRoom(room, 'room:state', serializeRoom(room));
+          broadcastRoomsList();
+          return;
+        }
 
         const maxPerTeam = maxTotal / 2;
         const blueCnt = humanPlayers.filter((p) => p.team === 'blue').length;
         const redCnt = humanPlayers.filter((p) => p.team === 'red').length;
 
         let assignedTeam: TeamId;
-        if (payload.team === 'blue' && blueCnt < maxPerTeam) {
+        if (room.mode === 'duel') {
+          assignedTeam = blueCnt === 0 ? 'blue' : 'red';
+        } else if (reqObj.team === 'blue' && blueCnt < maxPerTeam) {
           assignedTeam = 'blue';
-        } else if (payload.team === 'red' && redCnt < maxPerTeam) {
+        } else if (reqObj.team === 'red' && redCnt < maxPerTeam) {
           assignedTeam = 'red';
         } else if (blueCnt < maxPerTeam && blueCnt <= redCnt) {
           assignedTeam = 'blue';
-        } else if (redCnt < maxPerTeam) {
-          assignedTeam = 'red';
         } else {
-          assignedTeam = 'blue';
+          assignedTeam = 'red';
         }
 
-        room.players.set(clientId, {
-          id: clientId,
-          name,
+        const vitals = computeTankVitals(reqObj.tuning);
+        room.players.set(reqObj.id, {
+          id: reqObj.id,
+          name: reqObj.name,
           team: assignedTeam,
           ready: true,
-          isHost: room.hostId === clientId,
+          isHost: false,
           isBot: false,
-          tuning,
+          tuning: reqObj.tuning,
           x: 0,
           z: 0,
           hullYaw: 0,
@@ -938,19 +1154,22 @@ async function bootstrapServer() {
           botStrafeDir: 1,
           botStrafeTimer: 2,
           lastFireAt: 0,
-          ws,
+          ws: reqObj.ws,
         });
+        socketRoomMap.set(reqObj.id, room.code);
 
-        currentRoomCode = code;
-        sendToClient(ws, 'room:joined', serializeRoom(room));
+        sendToClient(reqObj.ws, 'room:joined', serializeRoom(room));
         broadcastRoom(room, 'room:state', serializeRoom(room));
+
+        const updatedHumans = Array.from(room.players.values()).filter((p) => !p.isBot).length;
+        if (room.mode === 'duel' || updatedHumans >= maxTotal) {
+          // 1v1 or full group server -> lock server & drop straight into arena!
+          startMatch(room);
+        } else {
+          broadcastRoomsList();
+        }
         return;
       }
-
-      if (!currentRoomCode || !rooms.has(currentRoomCode)) return;
-      const room = rooms.get(currentRoomCode)!;
-      const member = room.players.get(clientId);
-      if (!member) return;
 
       if (msg.type === 'room:update') {
         if (payload.team === 'blue' || payload.team === 'red') {
@@ -996,27 +1215,17 @@ async function bootstrapServer() {
           }
         }
         broadcastRoom(room, 'room:state', serializeRoom(room));
+        broadcastRoomsList();
         return;
       }
 
-      if (msg.type === 'room:start' && member.isHost) {
+      if ((msg.type === 'room:start' || msg.type === 'room:lock') && member.isHost) {
         startMatch(room);
         return;
       }
 
       if (msg.type === 'room:leave') {
-        room.players.delete(clientId);
-        currentRoomCode = null;
-        const remainingHumans = Array.from(room.players.values()).filter((p) => !p.isBot);
-        if (remainingHumans.length === 0) {
-          rooms.delete(room.code);
-        } else {
-          if (room.hostId === clientId) {
-            room.hostId = remainingHumans[0].id;
-            remainingHumans[0].isHost = true;
-          }
-          broadcastRoom(room, 'room:state', serializeRoom(room));
-        }
+        leaveCurrentRoom();
         return;
       }
 
@@ -1094,20 +1303,8 @@ async function bootstrapServer() {
     });
 
     ws.on('close', () => {
-      if (currentRoomCode && rooms.has(currentRoomCode)) {
-        const room = rooms.get(currentRoomCode)!;
-        room.players.delete(clientId);
-        const remainingHumans = Array.from(room.players.values()).filter((p) => !p.isBot);
-        if (remainingHumans.length === 0) {
-          rooms.delete(currentRoomCode);
-        } else {
-          if (room.hostId === clientId) {
-            room.hostId = remainingHumans[0].id;
-            remainingHumans[0].isHost = true;
-          }
-          broadcastRoom(room, 'room:state', serializeRoom(room));
-        }
-      }
+      cleanupClientPending();
+      leaveCurrentRoom();
     });
   });
 

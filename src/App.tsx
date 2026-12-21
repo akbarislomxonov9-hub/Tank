@@ -8,21 +8,39 @@ import {
   Flame,
   Gamepad2,
   ImagePlus,
+  Lock,
   MapPin,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
+  Search,
   Shield,
+  Terminal,
   Trash2,
+  Unlock,
+  UserCheck,
   Users,
+  UserX,
   Volume2,
   VolumeX,
   Wrench,
+  X,
   Zap,
 } from 'lucide-react';
 import { PubgMinimap } from './components/PubgMinimap';
 import { ArenaGameEngine } from './game/engine';
-import { MultiplayerClient, TransportKind } from './game/network';
+import {
+  SERVER_CODE_CATEGORIES,
+  SERVER_CODES,
+  ServerCodeCategory,
+} from './game/serverCodes';
+import {
+  JoinPendingEvent,
+  JoinRequestEvent,
+  MultiplayerClient,
+  TransportKind,
+} from './game/network';
 import {
   CAMO_LIST,
   DEFAULT_TUNING,
@@ -35,6 +53,7 @@ import {
   PRO_TANKS,
   ProTankSpec,
   RoomState,
+  ServerSummary,
   TankTuning,
   TeamId,
   UPGRADE_OPTIONS,
@@ -113,13 +132,21 @@ export default function App() {
   const [selectedMode, setSelectedMode] = useState<MatchMode>('solo');
   const [selectedFaction, setSelectedFaction] = useState<TeamId>(INITIAL_PROFILE.faction || 'blue');
 
-  // Room Code Multiplayer States
+  // Room Code & Live Server Browser States
   const [netConnected, setNetConnected] = useState(false);
   const [netTransport, setNetTransport] = useState<TransportKind>('ws');
   const [myClientId, setMyClientId] = useState('');
   const [roomState, setRoomState] = useState<RoomState | null>(null);
+  const [serverList, setServerList] = useState<ServerSummary[]>([]);
+  const [serverFilter, setServerFilter] = useState<'all' | 'duel' | 'group'>('all');
+  const [serverNameInput, setServerNameInput] = useState('');
+  const [createMode, setCreateMode] = useState<MatchMode>('duel');
+  const [selectedJoinServer, setSelectedJoinServer] = useState<ServerSummary | null>(null);
+  const [pendingJoin, setPendingJoin] = useState<JoinPendingEvent | null>(null);
+  const [incomingAlert, setIncomingAlert] = useState<JoinRequestEvent | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [roomError, setRoomError] = useState('');
+  const [roomNotice, setRoomNotice] = useState('');
   const [copiedCode, setCopiedCode] = useState<'none' | 'code' | 'link'>('none');
 
   // Mobile Auto-Rotate & Compact Controls
@@ -127,6 +154,21 @@ export default function App() {
   const [isPortrait, setIsPortrait] = useState(false);
   const [touchMode, setTouchMode] = useState(false);
   const [joyOffset, setJoyOffset] = useState({ x: 0, y: 0 });
+
+  // ESC Server Code Console (50 unique codes)
+  const consoleInputRef = useRef<HTMLInputElement | null>(null);
+  const consoleLogSeqRef = useRef(1);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [consoleInput, setConsoleInput] = useState('');
+  const [consoleSearch, setConsoleSearch] = useState('');
+  const [consoleCategory, setConsoleCategory] = useState<
+    'Barchasi' | ServerCodeCategory
+  >('Barchasi');
+  const [consoleLogs, setConsoleLogs] = useState<
+    { id: number; ok: boolean; code: string; message: string }[]
+  >([]);
+  const [consoleHistory, setConsoleHistory] = useState<string[]>([]);
+  const [consoleHistoryIdx, setConsoleHistoryIdx] = useState<number>(-1);
 
   useEffect(() => {
     const checkViewport = () => {
@@ -156,6 +198,100 @@ export default function App() {
     );
   }, [hud.phase, lobbyTab]);
 
+  const setConsoleVisible = (open: boolean) => {
+    setConsoleOpen(open);
+    engineRef.current?.setConsoleOpen(open);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Escape' || e.key === 'Escape') {
+        e.preventDefault();
+        setConsoleOpen((prev) => {
+          const next = !prev;
+          engineRef.current?.setConsoleOpen(next);
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (consoleOpen) {
+      const id = window.setTimeout(() => consoleInputRef.current?.focus(), 30);
+      return () => window.clearTimeout(id);
+    }
+  }, [consoleOpen]);
+
+  const runServerCode = (raw: string) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const res = engine.executeConsoleCode(raw);
+    const trimmed = raw.trim().toUpperCase();
+    const entry = {
+      id: consoleLogSeqRef.current++,
+      ok: res.ok,
+      code: res.code || trimmed || 'BO‘SH',
+      message: res.message,
+    };
+    setConsoleLogs((prev) => [entry, ...prev].slice(0, 20));
+    if (trimmed) {
+      setConsoleHistory((prev) => {
+        const next = [trimmed, ...prev.filter((c) => c !== trimmed)].slice(0, 30);
+        return next;
+      });
+    }
+    setConsoleHistoryIdx(-1);
+    setConsoleInput('');
+
+    if (res.ok) {
+      const latest = loadSavedProfile();
+      if (latest.tuning) setTuning(latest.tuning);
+      if (latest.mapId) setSelectedMap(latest.mapId);
+      if (latest.faction) setSelectedFaction(latest.faction);
+    }
+  };
+
+  const handleConsoleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runServerCode(consoleInput);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (consoleHistory.length === 0) return;
+      const nextIdx = Math.min(consoleHistory.length - 1, consoleHistoryIdx + 1);
+      setConsoleHistoryIdx(nextIdx);
+      setConsoleInput(consoleHistory[nextIdx]);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (consoleHistoryIdx <= 0) {
+        setConsoleHistoryIdx(-1);
+        setConsoleInput('');
+      } else {
+        const nextIdx = consoleHistoryIdx - 1;
+        setConsoleHistoryIdx(nextIdx);
+        setConsoleInput(consoleHistory[nextIdx]);
+      }
+    }
+  };
+
+  const filteredServerCodes = SERVER_CODES.filter((item) => {
+    if (consoleCategory !== 'Barchasi' && item.category !== consoleCategory) {
+      return false;
+    }
+    const q = consoleSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      item.code.toLowerCase().includes(q) ||
+      item.title.toLowerCase().includes(q) ||
+      item.description.toLowerCase().includes(q) ||
+      item.category.toLowerCase().includes(q) ||
+      String(item.id) === q
+    );
+  });
+
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
@@ -176,8 +312,14 @@ export default function App() {
         setMyClientId(id);
         engine.setClientId(id);
       },
+      onRoomsList: (list) => {
+        setServerList(list);
+      },
       onRoomJoined: (room) => {
         setRoomError('');
+        setRoomNotice('');
+        setPendingJoin(null);
+        setSelectedJoinServer(null);
         setRoomState(room);
         setSelectedMap(room.mapId);
         engine.setMap(room.mapId);
@@ -187,9 +329,52 @@ export default function App() {
         setRoomState(room);
         setSelectedMap(room.mapId);
         engine.setMap(room.mapId);
+        if (room.locked || room.status === 'playing') {
+          setIncomingAlert(null);
+        } else if (room.pendingRequests && room.pendingRequests.length === 0) {
+          setIncomingAlert(null);
+        }
       },
-      onRoomError: (msg) => setRoomError(msg),
+      onRoomError: (msg) => {
+        setPendingJoin(null);
+        setRoomError(msg);
+      },
+      onJoinPending: (info) => {
+        setRoomError('');
+        setRoomNotice('');
+        setSelectedJoinServer(null);
+        setPendingJoin(info);
+        setLobbyTab('room');
+      },
+      onJoinRequest: (ev) => {
+        setIncomingAlert(ev);
+        // Subtle notification chime for the server creator
+        try {
+          const ctx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(660, ctx.currentTime);
+          osc.frequency.setValueAtTime(880, ctx.currentTime + 0.11);
+          gain.gain.setValueAtTime(0.08, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.31);
+        } catch {
+          // Ignore audio block
+        }
+      },
+      onJoinRejected: (ev) => {
+        setPendingJoin(null);
+        setRoomError(ev.message || 'Server egasi so‘rovingizni rad etdi.');
+        setLobbyTab('room');
+      },
       onMatchStarted: (data) => {
+        setPendingJoin(null);
+        setIncomingAlert(null);
+        setSelectedJoinServer(null);
         setRoomState(data.room);
         engine.startMultiplayerMatch(data);
       },
@@ -304,20 +489,45 @@ export default function App() {
     engineRef.current?.setPlayerName(val);
   };
 
-  const handleCreateRoom = (mode: MatchMode) => {
+  const handleCreateRoom = (mode: MatchMode, customName?: string) => {
     if (mode === 'solo') return;
     setRoomError('');
-    netRef.current?.createRoom(playerName, mode, selectedMap, tuning, selectedFaction);
+    setRoomNotice('');
+    setPendingJoin(null);
+    const label =
+      (customName ?? serverNameInput).trim() ||
+      `${playerName.trim() || 'Komandir'} ${mode === 'duel' ? '1v1' : mode === 'squad2' ? '2v2' : '4v4'}`;
+    netRef.current?.createRoom(
+      playerName,
+      label,
+      mode,
+      selectedMap,
+      tuning,
+      selectedFaction,
+    );
   };
 
-  const handleJoinRoom = () => {
-    const code = joinCodeInput.trim().toUpperCase();
+  const handleJoinRoom = (overrideCode?: string) => {
+    const code = (overrideCode ?? joinCodeInput).trim().toUpperCase();
     if (code.length < 4) {
-      setRoomError('Kamida 4 ta belgili xona kodini kiriting.');
+      setRoomError('Kamida 4 ta belgili server kodini kiriting.');
+      return;
+    }
+    if (!playerName.trim()) {
+      setRoomError('Iltimos, avval ismingizni kiriting.');
       return;
     }
     setRoomError('');
-    netRef.current?.joinRoom(code, playerName, tuning, selectedFaction);
+    setRoomNotice('');
+    netRef.current?.joinRoom(code, playerName.trim(), tuning, selectedFaction);
+  };
+
+  const handleRespondRequest = (requestId: string, accept: boolean) => {
+    netRef.current?.respondJoinRequest(requestId, accept);
+    setIncomingAlert((prev) => (prev?.request.id === requestId ? null : prev));
+    if (accept) {
+      setRoomNotice('So‘rov qabul qilindi!');
+    }
   };
 
   const handleCopyCode = (kind: 'code' | 'link') => {
@@ -336,6 +546,7 @@ export default function App() {
     if (selectedMode === 'solo') {
       engineRef.current?.startSoloGame();
     } else {
+      setCreateMode(selectedMode);
       handleCreateRoom(selectedMode);
     }
   };
@@ -454,22 +665,49 @@ export default function App() {
                     [
                       { id: 'play', label: 'Lobbi' },
                       { id: 'tuning', label: 'Tyuning' },
-                      { id: 'room', label: 'Xona kodi' },
+                      { id: 'room', label: 'Serverlar' },
                     ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setLobbyTab(tab.id)}
-                      className={`px-2.5 py-1 rounded text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                        lobbyTab === tab.id
-                          ? 'bg-amber-500 text-slate-950 font-bold'
-                          : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
+                  ).map((tab) => {
+                    const pendingCount =
+                      tab.id === 'room' && roomState?.hostId === myClientId
+                        ? roomState.pendingRequests?.length || 0
+                        : 0;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setLobbyTab(tab.id);
+                          if (tab.id === 'room') {
+                            netRef.current?.requestRoomList();
+                          }
+                        }}
+                        className={`px-2.5 py-1 rounded text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+                          lobbyTab === tab.id
+                            ? 'bg-amber-500 text-slate-950 font-bold'
+                            : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        {tab.id === 'room' && serverList.length > 0 && pendingCount === 0 && (
+                          <span
+                            className={`font-mono-num text-[9px] px-1 rounded ${
+                              lobbyTab === 'room'
+                                ? 'bg-slate-950/20 text-slate-950'
+                                : 'bg-emerald-500/20 text-emerald-300'
+                            }`}
+                          >
+                            {serverList.length}
+                          </span>
+                        )}
+                        {pendingCount > 0 && (
+                          <span className="font-mono-num text-[9px] px-1.5 rounded bg-rose-500 text-white animate-pulse">
+                            {pendingCount}!
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </nav>
               </div>
 
@@ -485,6 +723,16 @@ export default function App() {
                 <span className="hidden md:inline font-mono-num text-[11px] text-slate-400">
                   Rekord: {hud.highScore.toLocaleString()}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => setConsoleVisible(!consoleOpen)}
+                  className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-1 text-[10px] sm:text-[11px] font-bold text-amber-300 cursor-pointer whitespace-nowrap"
+                  title="Server kod konsoli (ESC)"
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">ESC · Kodlar</span>
+                  <span className="sm:hidden">ESC</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setTouchMode((v) => !v)}
@@ -620,14 +868,17 @@ export default function App() {
                       <Play className="w-3.5 h-3.5 fill-current" />
                       {selectedMode === 'solo'
                         ? 'JANGGA KIRISH'
-                        : 'XONA KODI YARATISH'}
+                        : 'SERVER YARATISH'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => setLobbyTab('room')}
+                      onClick={() => {
+                        setLobbyTab('room');
+                        netRef.current?.requestRoomList();
+                      }}
                       className="w-full rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 py-1.5 text-[11px] font-semibold text-amber-300 cursor-pointer"
                     >
-                      Xona kodi orqali kirish
+                      Barcha serverlar ({serverList.length})
                     </button>
                   </div>
                 </div>
@@ -855,34 +1106,48 @@ export default function App() {
                 </div>
               )}
 
-              {/* TAB 3: XONA KODI MULTIPLAYER (1v1 & SQUAD · YAXSHI vs TERROR) */}
+              {/* TAB 3: ALOHIDA SERVERLAR, 1v1 / GURUH & KIRISH SO'ROVI */}
               {lobbyTab === 'room' && (
-                <div className="pointer-events-auto w-80 sm:w-96 max-h-full overflow-y-auto rounded-lg border border-slate-800 bg-[#0f141c]/92 p-3 shadow-xl flex flex-col gap-2.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-amber-400 flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5" />
-                      Xona kodi (
-                      {!netConnected
-                        ? 'Ulanmoqda...'
-                        : netTransport === 'vercel-relay'
-                          ? 'Vercel Onlayn · P2P'
-                          : netTransport === 'local-p2p'
-                            ? 'Mahalliy P2P'
-                            : 'WebSocket Onlayn'}
-                      )
+                <div className="pointer-events-auto w-[340px] sm:w-[440px] max-h-full overflow-y-auto rounded-lg border border-slate-800 bg-[#0f141c]/94 p-3 shadow-xl flex flex-col gap-2.5">
+                  {/* Header & Connection Status */}
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-amber-400 flex items-center gap-1.5 truncate">
+                      <Users className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        Serverlar ·{' '}
+                        {!netConnected
+                          ? 'Ulanmoqda...'
+                          : netTransport === 'vercel-relay'
+                            ? 'Vercel Onlayn'
+                            : netTransport === 'local-p2p'
+                              ? 'Mahalliy P2P'
+                              : 'WebSocket Onlayn'}
+                      </span>
                     </span>
-                    {roomState && (
+                    <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
-                          netRef.current?.leaveRoom();
-                          setRoomState(null);
-                        }}
-                        className="text-[11px] text-rose-400 hover:text-rose-300 cursor-pointer"
+                        onClick={() => netRef.current?.requestRoomList()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 cursor-pointer"
+                        title="Serverlar ro‘yxatini yangilash"
                       >
-                        Chiqish
+                        <RefreshCw className="w-3 h-3" />
+                        Yangilash
                       </button>
-                    )}
+                      {roomState && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            netRef.current?.leaveRoom();
+                            setRoomState(null);
+                            setIncomingAlert(null);
+                          }}
+                          className="text-[11px] text-rose-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          Chiqish
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {roomError && (
@@ -890,21 +1155,312 @@ export default function App() {
                       {roomError}
                     </div>
                   )}
+                  {roomNotice && (
+                    <div className="rounded border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                      {roomNotice}
+                    </div>
+                  )}
 
-                  {!roomState ? (
+                  {/* WAITING FOR HOST APPROVAL */}
+                  {pendingJoin ? (
+                    <div className="rounded-lg border border-amber-500/50 bg-amber-950/30 p-3.5 text-center flex flex-col gap-2">
+                      <div className="text-xs font-bold text-amber-300">
+                        So‘rov yuborildi — kutilmoqda...
+                      </div>
+                      <p className="text-[11px] text-slate-200">
+                        <span className="font-bold text-white">{pendingJoin.hostName}</span>{' '}
+                        (server: <span className="text-amber-300 font-semibold">{pendingJoin.serverName}</span>)
+                        sizga <span className="text-emerald-400 font-bold">Ha</span> yoki{' '}
+                        <span className="text-rose-400 font-bold">Yo‘q</span> bosishini kuting.
+                      </p>
+                      <div className="text-[10px] font-mono-num text-slate-400">
+                        Server kodi: {pendingJoin.code} · {pendingJoin.mode === 'duel' ? '1 vs 1 Arena' : pendingJoin.mode === 'squad2' ? '2 vs 2 Guruh' : '4 vs 4 Guruh'}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          netRef.current?.cancelJoinRequest();
+                          setPendingJoin(null);
+                        }}
+                        className="mt-1 rounded border border-slate-600 bg-slate-900 hover:bg-slate-800 py-1.5 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                      >
+                        So‘rovni bekor qilish
+                      </button>
+                    </div>
+                  ) : !roomState ? (
                     <>
-                      {/* Faction Choice for Room Create / Join */}
-                      <div className="rounded border border-slate-800 bg-slate-900/80 p-2">
-                        <p className="text-[10px] font-semibold text-slate-300 mb-1.5">
-                          Qaysi tomonda o‘ynaysiz?
+                      {/* JOIN REQUEST MODAL / FORM FOR SELECTED SERVER */}
+                      {selectedJoinServer && (
+                        <div className="rounded-lg border border-amber-500/60 bg-slate-900 p-2.5 flex flex-col gap-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="text-[10px] text-amber-400 font-semibold">
+                                Serverga kirish so‘rovi
+                              </div>
+                              <div className="text-xs font-bold text-white">
+                                {selectedJoinServer.serverName}{' '}
+                                <span className="font-mono-num text-[10px] text-slate-400">
+                                  #{selectedJoinServer.code}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                Host: {selectedJoinServer.hostName} ·{' '}
+                                {selectedJoinServer.mode === 'duel'
+                                  ? '1 vs 1'
+                                  : selectedJoinServer.mode === 'squad2'
+                                    ? '2 vs 2'
+                                    : '4 vs 4'}{' '}
+                                · {ZONE_MAPS[selectedJoinServer.mapId].name}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedJoinServer(null)}
+                              className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                              aria-label="Yopish"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div>
+                            <label className="text-[10px] text-slate-400 block mb-0.5">
+                              Ismingiz
+                            </label>
+                            <input
+                              type="text"
+                              value={playerName}
+                              onChange={(e) => handleNameChange(e.target.value)}
+                              maxLength={16}
+                              placeholder="Ismingizni kiriting"
+                              className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white focus:border-amber-500 focus:outline-none"
+                            />
+                          </div>
+
+                          <div>
+                            <span className="text-[10px] text-slate-400 block mb-1">
+                              Jang Qahramoni (Tank) tanlang
+                            </span>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1">
+                              {PRO_TANKS.map((pt) => {
+                                const active = (tuning.model || 't90') === pt.id;
+                                return (
+                                  <button
+                                    key={pt.id}
+                                    type="button"
+                                    onClick={() => handleSelectProTank(pt)}
+                                    className={`rounded border px-1.5 py-1 text-left cursor-pointer ${
+                                      active
+                                        ? 'border-amber-400 bg-amber-500/20 text-white'
+                                        : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                                    }`}
+                                  >
+                                    <div className="text-[10px] font-bold truncate">{pt.name}</div>
+                                    <div className="text-[8px] text-slate-400 truncate">{pt.role}</div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(['blue', 'red'] as const).map((tid) => (
+                              <button
+                                key={tid}
+                                type="button"
+                                onClick={() => handleFactionSelect(tid)}
+                                className={`rounded border py-1 text-[10px] font-bold cursor-pointer ${
+                                  selectedFaction === tid
+                                    ? tid === 'blue'
+                                      ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                                      : 'border-rose-400 bg-rose-500/20 text-rose-300'
+                                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                                }`}
+                              >
+                                {tid === 'blue' ? 'YAXSHI' : 'TERROR'}
+                              </button>
+                            ))}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleJoinRoom(selectedJoinServer.code)}
+                            className="w-full rounded bg-amber-500 hover:bg-amber-400 py-1.5 text-xs font-bold text-slate-950 cursor-pointer"
+                          >
+                            KIRISHNI SO‘RASH
+                          </button>
+                        </div>
+                      )}
+
+                      {/* ALL SERVERS BROWSER */}
+                      <div className="rounded border border-slate-800 bg-slate-900/80 p-2 flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[11px] font-bold text-slate-200">
+                            O‘yindagi barcha serverlar ({serverList.length})
+                          </p>
+                          <div className="flex items-center gap-1">
+                            {(
+                              [
+                                { id: 'all', label: 'Barchasi' },
+                                { id: 'duel', label: '1v1' },
+                                { id: 'group', label: 'Guruh' },
+                              ] as const
+                            ).map((f) => (
+                              <button
+                                key={f.id}
+                                type="button"
+                                onClick={() => setServerFilter(f.id)}
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                                  serverFilter === f.id
+                                    ? 'bg-amber-500 text-slate-950'
+                                    : 'bg-slate-800 text-slate-300'
+                                }`}
+                              >
+                                {f.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col gap-1 max-h-40 overflow-y-auto pr-0.5">
+                          {serverList.filter((s) =>
+                            serverFilter === 'all'
+                              ? true
+                              : serverFilter === 'duel'
+                                ? s.mode === 'duel'
+                                : s.mode !== 'duel',
+                          ).length === 0 ? (
+                            <div className="rounded border border-dashed border-slate-700 py-3 px-2 text-center text-[10px] text-slate-400">
+                              Hozircha faol server yo‘q. Pastdan o‘z 1v1 yoki guruh serveringizni yarating!
+                            </div>
+                          ) : (
+                            serverList
+                              .filter((s) =>
+                                serverFilter === 'all'
+                                  ? true
+                                  : serverFilter === 'duel'
+                                    ? s.mode === 'duel'
+                                    : s.mode !== 'duel',
+                              )
+                              .map((srv) => {
+                                const isLocked = srv.locked || srv.status === 'playing' || srv.playerCount >= srv.maxPlayers;
+                                const heroName =
+                                  PRO_TANKS.find((t) => t.id === srv.hostHero)?.name || srv.hostHero;
+                                return (
+                                  <div
+                                    key={srv.code}
+                                    className={`flex items-center justify-between gap-2 rounded border px-2 py-1.5 ${
+                                      isLocked
+                                        ? 'border-rose-500/30 bg-rose-950/20 opacity-80'
+                                        : 'border-slate-700/80 bg-slate-950/80 hover:border-amber-500/50'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="text-[11px] font-bold text-white truncate">
+                                          {srv.serverName}
+                                        </span>
+                                        <span className="font-mono-num text-[9px] text-slate-400 shrink-0">
+                                          #{srv.code}
+                                        </span>
+                                      </div>
+                                      <div className="text-[9px] text-slate-400 truncate">
+                                        {srv.hostName} · {heroName} ·{' '}
+                                        {srv.mode === 'duel' ? '1v1' : srv.mode === 'squad2' ? '2v2' : '4v4'} ·{' '}
+                                        {srv.playerCount}/{srv.maxPlayers} · {ZONE_MAPS[srv.mapId].name}
+                                      </div>
+                                    </div>
+                                    {isLocked ? (
+                                      <span className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-950/70 px-1.5 py-1 text-[9px] font-bold text-rose-300 shrink-0">
+                                        <Lock className="w-2.5 h-2.5" />
+                                        Bloklangan
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setSelectedJoinServer(srv)}
+                                        className="rounded bg-emerald-500 hover:bg-emerald-400 px-2 py-1 text-[10px] font-bold text-slate-950 cursor-pointer shrink-0"
+                                      >
+                                        Tanlash
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+                      </div>
+
+                      {/* CREATE SEPARATE SERVER (1v1 / 2v2 / 4v4 + HERO PICKER) */}
+                      <div className="rounded border border-amber-500/30 bg-slate-900/85 p-2.5 flex flex-col gap-2">
+                        <p className="text-[11px] font-bold text-amber-400">
+                          Alohida server yaratish (1v1 yoki Guruh)
                         </p>
+
+                        <input
+                          type="text"
+                          value={serverNameInput}
+                          onChange={(e) => setServerNameInput(e.target.value)}
+                          maxLength={26}
+                          placeholder={`Server nomi (masalan: ${playerName || 'Toshkent'} Arena)`}
+                          className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-white focus:border-amber-500 focus:outline-none"
+                        />
+
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              { id: 'duel', label: '1 vs 1' },
+                              { id: 'squad2', label: '2 vs 2' },
+                              { id: 'squad4', label: '4 vs 4' },
+                            ] as const
+                          ).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setCreateMode(m.id)}
+                              className={`rounded border py-1 text-[10px] font-bold cursor-pointer ${
+                                createMode === m.id
+                                  ? 'border-amber-400 bg-amber-500 text-slate-950'
+                                  : 'border-slate-700 bg-slate-950 text-slate-300'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div>
+                          <span className="text-[10px] text-slate-400 block mb-1">
+                            Qahramon (Tank) tanlang:
+                          </span>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1">
+                            {PRO_TANKS.map((pt) => {
+                              const active = (tuning.model || 't90') === pt.id;
+                              return (
+                                <button
+                                  key={pt.id}
+                                  type="button"
+                                  onClick={() => handleSelectProTank(pt)}
+                                  className={`rounded border px-1.5 py-1 text-left cursor-pointer ${
+                                    active
+                                      ? 'border-amber-400 bg-amber-500/20 text-white'
+                                      : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div className="text-[10px] font-bold truncate">{pt.name}</div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
                         <div className="grid grid-cols-2 gap-1.5">
                           {(['blue', 'red'] as const).map((tid) => (
                             <button
                               key={tid}
                               type="button"
                               onClick={() => handleFactionSelect(tid)}
-                              className={`rounded border py-1.5 px-2 text-[11px] font-bold cursor-pointer ${
+                              className={`rounded border py-1 text-[10px] font-bold cursor-pointer ${
                                 selectedFaction === tid
                                   ? tid === 'blue'
                                     ? 'border-sky-400 bg-sky-500/20 text-sky-300'
@@ -916,78 +1472,76 @@ export default function App() {
                             </button>
                           ))}
                         </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleCreateRoom(createMode)}
+                          className="w-full rounded bg-amber-500 hover:bg-amber-400 py-1.5 text-xs font-bold text-slate-950 cursor-pointer"
+                        >
+                          {createMode === 'duel'
+                            ? '1v1 SERVER YARATISH'
+                            : createMode === 'squad2'
+                              ? '2v2 GURUH SERVERI YARATISH'
+                              : '4v4 GURUH SERVERI YARATISH'}
+                        </button>
                       </div>
 
-                      <div className="rounded border border-slate-800 bg-slate-900/80 p-2.5">
-                        <p className="text-[11px] font-semibold text-slate-200 mb-1.5">
-                          Xona kodi yaratish
-                        </p>
-                        <div className="grid grid-cols-3 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleCreateRoom('duel')}
-                            className="rounded bg-amber-500 hover:bg-amber-400 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer"
-                          >
-                            1 vs 1
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCreateRoom('squad2')}
-                            className="rounded bg-sky-500 hover:bg-sky-400 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer"
-                          >
-                            2 vs 2
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCreateRoom('squad4')}
-                            className="rounded bg-emerald-500 hover:bg-emerald-400 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer"
-                          >
-                            4 vs 4
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="rounded border border-slate-800 bg-slate-900/80 p-2.5">
-                        <p className="text-[11px] font-semibold text-slate-200 mb-1.5">
-                          Xona kodi orqali kirish
-                        </p>
-                        <div className="flex gap-1.5">
-                          <input
-                            type="text"
-                            value={joinCodeInput}
-                            onChange={(e) =>
-                              setJoinCodeInput(e.target.value.toUpperCase())
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleJoinRoom();
-                            }}
-                            maxLength={8}
-                            placeholder="Xona kodi (AB49XZ)"
-                            className="flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-xs uppercase text-white focus:border-amber-500 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={handleJoinRoom}
-                            className="rounded bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-bold text-slate-950 cursor-pointer"
-                          >
-                            Kirish
-                          </button>
-                        </div>
+                      {/* DIRECT ROOM CODE JOIN */}
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={joinCodeInput}
+                          onChange={(e) =>
+                            setJoinCodeInput(e.target.value.toUpperCase())
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleJoinRoom();
+                          }}
+                          maxLength={8}
+                          placeholder="Kod bilan so‘rov (AB49XZ)"
+                          className="flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono-num text-[11px] uppercase text-white focus:border-amber-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleJoinRoom()}
+                          className="rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1 text-[11px] font-bold text-amber-300 cursor-pointer"
+                        >
+                          So‘rash
+                        </button>
                       </div>
                     </>
                   ) : (
                     <>
-                      {/* Active Room Header & Shareable Xona kodi */}
+                      {/* ACTIVE SERVER HEADER */}
                       <div className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/30 px-2.5 py-1.5">
-                        <div>
-                          <span className="text-[10px] text-amber-200 block">
-                            Xona kodi (Do‘stga yuboring)
-                          </span>
-                          <span className="font-mono-num text-base font-bold tracking-widest text-amber-400">
-                            {roomState.code}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold text-white truncate">
+                              {roomState.serverName}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold shrink-0 ${
+                                roomState.locked
+                                  ? 'bg-rose-500/25 text-rose-300'
+                                  : 'bg-emerald-500/25 text-emerald-300'
+                              }`}
+                            >
+                              {roomState.locked ? (
+                                <>
+                                  <Lock className="w-2.5 h-2.5" /> Bloklangan
+                                </>
+                              ) : (
+                                <>
+                                  <Unlock className="w-2.5 h-2.5" /> Ochiq
+                                </>
+                              )}
+                            </span>
+                          </div>
+                          <span className="font-mono-num text-[11px] font-bold tracking-widest text-amber-400">
+                            KOD: {roomState.code}
                           </span>
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => handleCopyCode('code')}
@@ -998,17 +1552,64 @@ export default function App() {
                             ) : (
                               <Copy className="w-3 h-3" />
                             )}
-                            {copiedCode === 'code' ? 'Nusxalandi' : 'Kod'}
+                            {copiedCode === 'code' ? 'OK' : 'Kod'}
                           </button>
                           <button
                             type="button"
                             onClick={() => handleCopyCode('link')}
                             className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-semibold text-slate-200 cursor-pointer"
                           >
-                            {copiedCode === 'link' ? 'Havola ✓' : 'Havola'}
+                            {copiedCode === 'link' ? '✓' : 'Havola'}
                           </button>
                         </div>
                       </div>
+
+                      {/* PENDING JOIN REQUESTS LIST FOR HOST */}
+                      {isHost && roomState.pendingRequests && roomState.pendingRequests.length > 0 && (
+                        <div className="rounded border border-amber-500/60 bg-amber-950/35 p-2 flex flex-col gap-1.5">
+                          <span className="text-[10px] font-bold text-amber-300">
+                            Kirish so‘rovlari ({roomState.pendingRequests.length})
+                          </span>
+                          {roomState.pendingRequests.map((req) => {
+                            const hName =
+                              PRO_TANKS.find((t) => t.id === req.tuning.model)?.name ||
+                              req.tuning.model;
+                            return (
+                              <div
+                                key={req.id}
+                                className="flex items-center justify-between gap-2 rounded bg-slate-950/80 border border-slate-800 px-2 py-1.5"
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-[11px] font-bold text-white truncate">
+                                    {req.name} kirmoqchi
+                                  </div>
+                                  <div className="text-[9px] text-slate-400 truncate">
+                                    {hName} · {req.team === 'red' ? 'TERROR' : 'YAXSHI'}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRespondRequest(req.id, true)}
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-500 hover:bg-emerald-400 px-2 py-1 text-[10px] font-bold text-slate-950 cursor-pointer"
+                                  >
+                                    <UserCheck className="w-3 h-3" />
+                                    Ha
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRespondRequest(req.id, false)}
+                                    className="inline-flex items-center gap-1 rounded bg-rose-500 hover:bg-rose-400 px-2 py-1 text-[10px] font-bold text-white cursor-pointer"
+                                  >
+                                    <UserX className="w-3 h-3" />
+                                    Yo‘q
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
 
                       {/* Host Settings */}
                       {isHost && (
@@ -1096,7 +1697,7 @@ export default function App() {
                               </div>
                               {list.length === 0 ? (
                                 <p className="text-[10px] text-slate-500">
-                                  {roomState.fillBots ? 'Bot bilan to‘ladi' : "Bo'sh"}
+                                  {roomState.fillBots ? 'Bot bilan to‘ladi' : 'Kutilmoqda...'}
                                 </p>
                               ) : (
                                 list.map((m) => (
@@ -1104,7 +1705,11 @@ export default function App() {
                                     key={m.id}
                                     className="truncate text-slate-200 font-medium text-[10px]"
                                   >
-                                    {m.name} {m.isHost ? '(Host)' : ''}
+                                    {m.name}{' '}
+                                    <span className="text-slate-400">
+                                      ({PRO_TANKS.find((t) => t.id === m.tuning.model)?.name.split(' ')[0] || 'T90'})
+                                    </span>
+                                    {m.isHost ? ' ★' : ''}
                                   </div>
                                 ))
                               )}
@@ -1114,19 +1719,27 @@ export default function App() {
                       </div>
 
                       {isHost ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            tryLockLandscape();
-                            netRef.current?.startRoomMatch();
-                          }}
-                          className="w-full rounded bg-amber-500 hover:bg-amber-400 py-2 text-xs font-bold text-slate-950 cursor-pointer"
-                        >
-                          JANGNI BOSHLASH
-                        </button>
+                        <div className="flex flex-col gap-1">
+                          <p className="text-[10px] text-slate-400 text-center">
+                            {roomState.mode === 'duel'
+                              ? 'Raqib so‘rovini «Ha» bosishingiz bilan 1 ga 1 arena boshlanadi va server bloklanadi.'
+                              : 'Guruh to‘lganda yoki pastdagi tugma bosilganda server bloklanadi va jang boshlanadi.'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              tryLockLandscape();
+                              netRef.current?.startRoomMatch();
+                            }}
+                            className="w-full inline-flex items-center justify-center gap-1.5 rounded bg-amber-500 hover:bg-amber-400 py-2 text-xs font-bold text-slate-950 cursor-pointer"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            SERVERNI BLOKLASH VA BOSHLASH
+                          </button>
+                        </div>
                       ) : (
                         <p className="text-center text-[11px] text-slate-400 py-1">
-                          Xona egasi jangni boshlashini kuting...
+                          Server egasi jangni boshlashini kuting...
                         </p>
                       )}
                     </>
@@ -1154,12 +1767,97 @@ export default function App() {
             {/* Compact Footer Controls Hint */}
             <div className="pointer-events-auto flex items-center justify-between text-[10px] text-slate-400 px-1">
               <span>
-                WASD: Yurish · Sichqoncha: Otish · V: Ko‘rish · Q: Tutun · Shift: Tezlanish · E: EMP
+                WASD: Yurish · Sichqoncha: Otish · V: Ko‘rish · Q: Tutun · Shift: Tezlanish · E: EMP · ESC: 50 ta kod
               </span>
               <span>{autoRotated ? 'Avto-gorizontal rejim faol' : ''}</span>
             </div>
           </div>
         )}
+
+        {/* ==================== HOST JOIN REQUEST POPUP (HA / YO'Q) ==================== */}
+        {(() => {
+          const activeReq =
+            isHost && roomState && !roomState.locked && roomState.pendingRequests?.length
+              ? {
+                  code: roomState.code,
+                  serverName: roomState.serverName,
+                  mode: roomState.mode,
+                  request: roomState.pendingRequests[0],
+                }
+              : incomingAlert;
+          if (!activeReq || hud.phase === 'playing') return null;
+          const hero =
+            PRO_TANKS.find((t) => t.id === activeReq.request.tuning.model)?.name ||
+            activeReq.request.tuning.model;
+          const isDuel = activeReq.mode === 'duel';
+          return (
+            <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/70 p-3">
+              <div className="max-w-sm w-full rounded-xl border-2 border-amber-400 bg-[#0f141c] p-4 shadow-2xl">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                    Kirish so‘rovi · {isDuel ? '1 vs 1 Arena' : activeReq.mode === 'squad2' ? '2 vs 2 Guruh' : '4 vs 4 Guruh'}
+                  </span>
+                  <span className="font-mono-num text-[10px] text-slate-400">
+                    #{activeReq.code}
+                  </span>
+                </div>
+
+                <h3 className="font-display text-lg font-bold text-white mt-1.5">
+                  <span className="text-amber-300">{activeReq.request.name}</span> kirmoqchi!
+                </h3>
+
+                <div className="mt-2 rounded border border-slate-800 bg-slate-900/90 p-2.5 text-[11px] flex flex-col gap-1">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Server:</span>
+                    <span className="font-semibold text-white">{activeReq.serverName}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Qahramon (Tank):</span>
+                    <span className="font-semibold text-amber-300">{hero}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Tomon:</span>
+                    <span
+                      className={`font-bold ${
+                        activeReq.request.team === 'red' ? 'text-rose-400' : 'text-sky-400'
+                      }`}
+                    >
+                      {activeReq.request.team === 'red' ? 'TERROR' : 'YAXSHI'}
+                    </span>
+                  </div>
+                </div>
+
+                <p className="mt-2 text-[10px] text-slate-400">
+                  {isDuel
+                    ? '«HA» bossangiz ikkovingiz darhol 1 ga 1 arenaga tushasiz va server bloklanadi.'
+                    : '«HA» bossangiz guruhga qo‘shiladi. Guruh to‘lganda server avtomatik bloklanadi.'}
+                </p>
+
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tryLockLandscape();
+                      handleRespondRequest(activeReq.request.id, true);
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 rounded bg-emerald-500 hover:bg-emerald-400 py-2 text-xs font-bold text-slate-950 cursor-pointer"
+                  >
+                    <UserCheck className="w-4 h-4" />
+                    HA (Arenaga)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRespondRequest(activeReq.request.id, false)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded bg-rose-500 hover:bg-rose-400 py-2 text-xs font-bold text-white cursor-pointer"
+                  >
+                    <UserX className="w-4 h-4" />
+                    YO‘Q (Rad etish)
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* ==================== 1ST-PERSON COMMANDER / SNIPER OPTIC OVERLAY ==================== */}
         {!isInMenuOrLobby && hud.cameraMode === 'commander' && hud.phase === 'playing' && (
@@ -1325,6 +2023,15 @@ export default function App() {
                     >
                       <Crosshair className="w-3 h-3" />
                       {!compactUi && 'Avto'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConsoleVisible(!consoleOpen)}
+                      title="Server kod konsoli (ESC)"
+                      className="rounded border border-amber-500/50 bg-amber-950/75 hover:bg-amber-900/80 px-2 py-1 text-[10px] font-bold text-amber-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Terminal className="w-3 h-3" />
+                      {compactUi ? 'ESC' : 'ESC · Kod'}
                     </button>
                     <button
                       type="button"
@@ -1702,6 +2409,179 @@ export default function App() {
                 >
                   Lobbi
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {/* ==================== ESC SERVER CODE CONSOLE (50 UNIQUE CODES) ==================== */}
+        {consoleOpen && (
+          <div
+            className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-2 sm:p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setConsoleVisible(false);
+            }}
+          >
+            <div className="w-full max-w-3xl max-h-full flex flex-col rounded-xl border border-amber-500/50 bg-[#0f141c] shadow-2xl overflow-hidden">
+              {/* Console Header */}
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/90 px-3 sm:px-4 py-2.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Terminal className="w-4 h-4 text-amber-400 shrink-0" />
+                  <h2 className="font-display text-xs sm:text-sm font-bold text-white truncate">
+                    Server Kod Konsoli ({SERVER_CODES.length} ta kod)
+                  </h2>
+                  <span className="hidden sm:inline font-mono-num text-[10px] rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                    ESC
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConsoleVisible(false)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-200 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Yopish
+                </button>
+              </div>
+
+              {/* Code Input Bar */}
+              <div className="p-2.5 sm:p-3 border-b border-slate-800 bg-[#0b1018]">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    runServerCode(consoleInput);
+                  }}
+                  className="flex items-center gap-2"
+                >
+                  <div className="relative flex-1">
+                    <span className="absolute left-2.5 top-1/2 -translate-y-1/2 font-mono-num text-xs font-bold text-amber-400">
+                      &gt;_
+                    </span>
+                    <input
+                      ref={consoleInputRef}
+                      type="text"
+                      value={consoleInput}
+                      onChange={(e) => setConsoleInput(e.target.value.toUpperCase())}
+                      onKeyDown={handleConsoleKeyDown}
+                      placeholder="Server kodini kiriting (masalan: GODMODE, FULLHP, TURBO, T90PRO)..."
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full rounded border border-amber-500/40 bg-slate-950 pl-9 pr-3 py-2 font-mono-num text-xs sm:text-sm font-bold text-amber-200 placeholder:font-normal placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="rounded bg-amber-500 hover:bg-amber-400 active:scale-[0.98] px-3 sm:px-4 py-2 text-xs font-bold text-slate-950 cursor-pointer shrink-0"
+                  >
+                    Qo‘llash
+                  </button>
+                </form>
+
+                {/* Console Output Log */}
+                {consoleLogs.length > 0 && (
+                  <div className="mt-2 max-h-20 overflow-y-auto rounded border border-slate-800 bg-slate-950/90 px-2.5 py-1.5 flex flex-col gap-1">
+                    {consoleLogs.slice(0, 6).map((log) => (
+                      <div
+                        key={log.id}
+                        className={`flex items-start gap-2 text-[11px] font-mono-num ${
+                          log.ok ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        <span className="font-bold shrink-0">[{log.code}]</span>
+                        <span className="font-sans text-slate-200">{log.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Search & Category Tabs */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 border-b border-slate-800 bg-slate-900/70 px-2.5 sm:px-3 py-2">
+                <div className="relative sm:w-52 shrink-0">
+                  <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={consoleSearch}
+                    onChange={(e) => setConsoleSearch(e.target.value)}
+                    placeholder="Kod yoki nom qidirish..."
+                    className="w-full rounded border border-slate-700 bg-slate-950 pl-7 pr-2 py-1 text-[11px] text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-center gap-1 overflow-x-auto pb-0.5 sm:pb-0">
+                  {SERVER_CODE_CATEGORIES.map((cat) => {
+                    const count =
+                      cat === 'Barchasi'
+                        ? SERVER_CODES.length
+                        : SERVER_CODES.filter((c) => c.category === cat).length;
+                    const active = consoleCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setConsoleCategory(cat)}
+                        className={`rounded border px-2 py-1 text-[10px] font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                          active
+                            ? 'border-amber-500 bg-amber-500 text-slate-950 font-bold'
+                            : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        {cat} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Clickable Grid of All 50 Server Codes */}
+              <div className="flex-1 overflow-y-auto p-2.5 sm:p-3 bg-[#0c1118]">
+                {filteredServerCodes.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-slate-400">
+                    Qidiruv bo‘yicha kod topilmadi.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {filteredServerCodes.map((entry) => (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => runServerCode(entry.code)}
+                        className="group flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/90 hover:border-amber-500/70 hover:bg-slate-800/90 px-2.5 py-2 text-left transition-colors cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono-num text-[9px] text-slate-500">
+                              #{entry.id}
+                            </span>
+                            <span className="font-mono-num text-xs font-bold text-amber-400 group-hover:text-amber-300">
+                              {entry.code}
+                            </span>
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-semibold text-slate-300">
+                              {entry.category}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-semibold text-white mt-0.5 truncate">
+                            {entry.title}
+                          </div>
+                          <div className="text-[10px] text-slate-400 leading-snug">
+                            {entry.description}
+                          </div>
+                        </div>
+                        <span className="mt-1 shrink-0 rounded border border-amber-500/30 bg-amber-500/10 group-hover:bg-amber-500 group-hover:text-slate-950 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 transition-colors">
+                          Ishlat
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Footer Hint */}
+              <div className="flex items-center justify-between gap-2 border-t border-slate-800 bg-slate-950/90 px-3 py-1.5 text-[10px] text-slate-400">
+                <span>
+                  Bosish orqali darhol ishga tushadi · ↑↓: Oldingi kodlar · Enter: Qo‘llash
+                </span>
+                <span className="font-mono-num text-amber-400/90">
+                  {filteredServerCodes.length} / {SERVER_CODES.length}
+                </span>
               </div>
             </div>
           </div>
